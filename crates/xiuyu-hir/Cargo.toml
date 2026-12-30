@@ -1,0 +1,9 @@
+[package]
+name = "xiuyu-hir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xiuyu-span.workspace = true
+xiuyu-ast.workspace = true

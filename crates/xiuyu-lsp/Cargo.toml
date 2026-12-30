@@ -1,0 +1,19 @@
+[package]
+name = "xiuyu-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xiuyu-lsp"
+path = "src/main.rs"
+
+[dependencies]
+xiuyu-span.workspace = true
+xiuyu-lexer.workspace = true
+xiuyu-ast.workspace = true
+xiuyu-parser.workspace = true
+xiuyu-hir.workspace = true
+xiuyu-typeck.workspace = true
+xiuyu-borrowck.workspace = true
+xiuyu-fmt.workspace = true

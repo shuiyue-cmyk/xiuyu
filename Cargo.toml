@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xiuyu-span",
+    "crates/xiuyu-lexer",
+    "crates/xiuyu-ast",
+    "crates/xiuyu-parser",
+    "crates/xiuyu-hir",
+    "crates/xiuyu-typeck",
+    "crates/xiuyu-borrowck",
+    "crates/xiuyu-mir",
+    "crates/xiuyu-codegen",
+    "crates/xiuyu-fmt",
+    "crates/xiuyu-cli",
+    "crates/xiuyu-lsp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Crino <shuiyue-cmyk@users.noreply.github.com>"]
+repository = "https://github.com/shuiyue-cmyk/xiuyu"
+description = "锈语 (Xiuyu) — 简体中文系统级编程语言，真·自研前端与双后端的中文 Rust"
+
+[workspace.dependencies]
+xiuyu-span = { path = "crates/xiuyu-span" }
+xiuyu-lexer = { path = "crates/xiuyu-lexer" }
+xiuyu-ast = { path = "crates/xiuyu-ast" }
+xiuyu-parser = { path = "crates/xiuyu-parser" }
+xiuyu-hir = { path = "crates/xiuyu-hir" }
+xiuyu-typeck = { path = "crates/xiuyu-typeck" }
+xiuyu-borrowck = { path = "crates/xiuyu-borrowck" }
+xiuyu-mir = { path = "crates/xiuyu-mir" }
+xiuyu-codegen = { path = "crates/xiuyu-codegen" }
+xiuyu-fmt = { path = "crates/xiuyu-fmt" }

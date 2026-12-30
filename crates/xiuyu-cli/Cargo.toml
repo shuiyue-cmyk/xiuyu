@@ -1,0 +1,25 @@
+[package]
+name = "xiuyu-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xiuyu"
+path = "src/main.rs"
+
+[[bin]]
+name = "huocang"
+path = "src/huocang.rs"
+
+[dependencies]
+xiuyu-span.workspace = true
+xiuyu-lexer.workspace = true
+xiuyu-ast.workspace = true
+xiuyu-parser.workspace = true
+xiuyu-hir.workspace = true
+xiuyu-typeck.workspace = true
+xiuyu-borrowck.workspace = true
+xiuyu-mir.workspace = true
+xiuyu-codegen.workspace = true
+xiuyu-fmt.workspace = true

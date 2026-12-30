@@ -1,0 +1,8 @@
+[package]
+name = "xiuyu-lexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xiuyu-span.workspace = true

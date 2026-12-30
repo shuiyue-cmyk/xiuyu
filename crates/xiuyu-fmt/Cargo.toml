@@ -1,0 +1,11 @@
+[package]
+name = "xiuyu-fmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xiuyu-span.workspace = true
+xiuyu-lexer.workspace = true
+xiuyu-ast.workspace = true
+xiuyu-parser.workspace = true

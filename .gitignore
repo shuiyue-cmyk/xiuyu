@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.exe
+*.pdb
+*.o
+*.out
+.DS_Store
+Thumbs.db
+.swarm-logs/
+*.tmp
