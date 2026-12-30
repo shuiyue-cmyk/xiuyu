@@ -6,7 +6,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-red.svg)](LICENSE)
 [![CI](https://github.com/shuiyue-cmyk/xiuyu/actions/workflows/ci.yml/badge.svg)](https://github.com/shuiyue-cmyk/xiuyu/actions/workflows/ci.yml)
 
 简体中文 | [English](README_EN.md) · [语法手册](docs/语法手册.md) · [架构设计](docs/架构设计.md) · [示例集](examples/)
@@ -402,6 +402,6 @@ CI（`.github/workflows/ci.yml`）在 `ubuntu-latest` 与 `windows-latest` 上�
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 Crino · Built with 🦀 and a DeepSeek Agent Swarm.
+[GNU AGPL-3.0](LICENSE) © 2026 Crino · Built with 🦀 and a DeepSeek Agent Swarm.（强传染性开源协议：修改、分发或作为网络服务部署均须以 AGPL-3.0 同等开源。）
 
 [English README](README_EN.md) · [语法手册](docs/语法手册.md) · [架构设计](docs/架构设计.md) · [提交 Issue](https://github.com/shuiyue-cmyk/xiuyu/issues)

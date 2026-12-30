@@ -6,7 +6,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-red.svg)](LICENSE)
 [![CI](https://github.com/shuiyue-cmyk/xiuyu/actions/workflows/ci.yml/badge.svg)](https://github.com/shuiyue-cmyk/xiuyu/actions/workflows/ci.yml)
 
 [简体中文](README.md) | English
@@ -360,6 +360,6 @@ If this reminds you of a late night in 2026 — Rattle and Blood trending on Hac
 
 ## License
 
-[MIT](LICENSE) © 2026 Crino · Built with 🦀 and a DeepSeek Agent Swarm.
+[GNU AGPL-3.0](LICENSE) © 2026 Crino · Built with 🦀 and a DeepSeek Agent Swarm. (Strong copyleft: modifications, redistribution, and network-service deployment must remain open source under AGPL-3.0.)
 
 [简体中文 README](README.md) · [语法手册 (Chinese grammar reference)](docs/语法手册.md) · [架构设计 (Chinese architecture notes)](docs/架构设计.md)

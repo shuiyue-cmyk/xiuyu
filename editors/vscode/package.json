@@ -4,7 +4,7 @@
   "description": "锈语 (Xiuyu) 中文系统级编程语言支持：语法高亮、括号与注释配置，以及 xiuyu-lsp 语言服务器驱动的实时中文诊断、补全、悬停与格式化。",
   "version": "0.1.0",
   "publisher": "xiuyu",
-  "license": "MIT",
+  "license": "AGPL-3.0-or-later",
   "repository": {
     "type": "git",
     "url": "https://github.com/shuiyue-cmyk/xiuyu"
