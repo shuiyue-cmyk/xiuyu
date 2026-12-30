@@ -489,7 +489,7 @@ impl Dumper {
             ExprKind::Block(b) => {
                 let t = self.fresh_temp();
                 self.emit(format!("{} = 块 {{", t));
-                self.lines.push(format!("            ; 进入块"));
+                self.lines.push("            ; 进入块".to_string());
                 self.dump_block(b, false);
                 self.lines.push(format!("        }}; // {}", t));
                 if let Some(tail) = &b.tail {

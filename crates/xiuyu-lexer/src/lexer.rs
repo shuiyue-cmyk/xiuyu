@@ -379,7 +379,7 @@ impl<'a> Lexer<'a> {
             if matches!(self.peek(), Some('+') | Some('-')) {
                 self.bump();
             }
-            if self.peek().map_or(false, |c| c.is_ascii_digit()) {
+            if self.peek().is_some_and(|c| c.is_ascii_digit()) {
                 is_float = true;
                 while let Some(c) = self.peek() {
                     if c == '_' || c.is_ascii_digit() {
@@ -416,7 +416,7 @@ impl<'a> Lexer<'a> {
 
         let float_suffix = suffix
             .as_deref()
-            .map_or(false, |s| s.starts_with('f') || s.starts_with('浮'));
+            .is_some_and(|s| s.starts_with('f') || s.starts_with('浮'));
 
         if is_float || float_suffix {
             match normalized.parse::<f64>() {

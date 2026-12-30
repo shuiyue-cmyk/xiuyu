@@ -16,7 +16,7 @@ pub(crate) fn generic_names(params: &[GenericParam]) -> Vec<String> {
 }
 
 /// 展平顶层项（递归展开内联模块 `模块 xxx { ... }`）。
-pub(crate) fn flatten_items<'a>(items: &'a [Item]) -> Vec<&'a Item> {
+pub(crate) fn flatten_items(items: &[Item]) -> Vec<&Item> {
     let mut out = Vec::new();
     for item in items {
         out.push(item);

@@ -10,6 +10,9 @@ pub mod c_backend;
 pub mod rust_backend;
 pub mod rs_to_xy;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Mir,

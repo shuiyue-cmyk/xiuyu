@@ -151,7 +151,7 @@ impl<'a> TypeChecker<'a> {
             let target_key = impl_target_key(&target);
             let defaults = default_methods.get(&trait_name);
             for sig in &trait_info.methods {
-                if defaults.map_or(false, |set| set.contains(&sig.name)) {
+                if defaults.is_some_and(|set| set.contains(&sig.name)) {
                     continue;
                 }
                 if !imp.methods.iter().any(|m| m.name.name == sig.name) {
@@ -846,9 +846,9 @@ impl<'a> TypeChecker<'a> {
                 (lt, rt)
             } else if left_is_lit && !right_is_lit {
                 let rt = self.check_expr(right, None);
-                let exp_left = if left_is_int_lit && rt.is_integer() {
-                    Some(rt.clone())
-                } else if left_is_float_lit && matches!(rt, Type::Float(_)) {
+                let exp_left = if (left_is_int_lit && rt.is_integer())
+                    || (left_is_float_lit && matches!(rt, Type::Float(_)))
+                {
                     Some(rt.clone())
                 } else {
                     None
@@ -867,9 +867,9 @@ impl<'a> TypeChecker<'a> {
             }
         } else if left_is_lit && !right_is_lit {
             let rt = self.check_expr(right, None);
-            let exp_left = if left_is_int_lit && rt.is_integer() {
-                Some(rt.clone())
-            } else if left_is_float_lit && matches!(rt, Type::Float(_)) {
+            let exp_left = if (left_is_int_lit && rt.is_integer())
+                || (left_is_float_lit && matches!(rt, Type::Float(_)))
+            {
                 Some(rt.clone())
             } else {
                 None
@@ -1799,6 +1799,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_call_args_generic(
         &mut self,
         display: &str,
@@ -2165,7 +2166,7 @@ impl<'a> TypeChecker<'a> {
                 None => {
                     elem_ty = Some(ty);
                 }
-                Some(et) if matches!(et, Type::Unknown) => {
+                Some(Type::Unknown) => {
                     if !matches!(ty, Type::Unknown) {
                         elem_ty = Some(ty);
                     }
@@ -3096,7 +3097,7 @@ impl<'a> TypeChecker<'a> {
         match peel_refs(expected) {
             Type::Option(_) => name == "无",
             Type::Result(_, _) => false,
-            Type::Enum { name: ename, .. } => self.hir.enums.get(ename).map_or(false, |info| {
+            Type::Enum { name: ename, .. } => self.hir.enums.get(ename).is_some_and(|info| {
                 info.variants
                     .iter()
                     .any(|(v, ftys)| v == name && ftys.is_empty())
@@ -3661,7 +3662,7 @@ impl<'a> TypeChecker<'a> {
             PatternKind::Variant { path, fields } => {
                 let vname = path.last_name().unwrap_or("");
                 match base {
-                    Type::Enum { name, .. } => self.hir.enums.get(name).map_or(false, |info| {
+                    Type::Enum { name, .. } => self.hir.enums.get(name).is_some_and(|info| {
                         info.variants.len() == 1
                             && info.variants[0].0 == vname
                             && fields.len() == info.variants[0].1.len()

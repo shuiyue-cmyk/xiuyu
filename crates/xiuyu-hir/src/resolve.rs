@@ -107,7 +107,7 @@ pub fn lower_type_expr(
     (result, diagnostics)
 }
 
-fn flatten_items<'a>(items: &'a [Item]) -> Vec<&'a Item> {
+fn flatten_items(items: &[Item]) -> Vec<&Item> {
     let mut out = Vec::new();
     for item in items {
         out.push(item);

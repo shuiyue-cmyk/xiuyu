@@ -53,7 +53,7 @@ impl Parser {
             Some(t) => Span::new(file, t.span.end, t.span.end),
             None => Span::new(file, 0, 0),
         };
-        if toks.last().map_or(true, |t| t.kind != TokenKind::Eof) {
+        if toks.last().is_none_or(|t| t.kind != TokenKind::Eof) {
             toks.push(Token::new(TokenKind::Eof, eof_span, ""));
         }
         let unit_variants = collect_unit_variants(&toks);
@@ -864,8 +864,6 @@ impl Parser {
         loop {
             if matches!(self.peek(), TokenKind::Lifetime(_)) {
                 self.bump();
-            } else if self.is_gt_like() || self.at_eof() {
-                return;
             } else {
                 return;
             }

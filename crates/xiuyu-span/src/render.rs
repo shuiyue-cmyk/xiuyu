@@ -305,7 +305,11 @@ pub fn render_diagnostic(diag: &Diagnostic, sm: &SourceMap, opts: RenderOptions)
             out.push('\n');
         }
         if let Some(help) = &diag.help {
-            let text = format!("= 建议: {}", help);
+            let clean_help = help
+                .strip_prefix("建议: ")
+                .or_else(|| help.strip_prefix("建议："))
+                .unwrap_or(help);
+            let text = format!("= 建议: {}", clean_help);
             out.push_str(&" ".repeat(indent));
             out.push_str(&paint(opts, GREEN, &text));
             out.push('\n');

@@ -283,7 +283,7 @@ impl<'a> Interp<'a> {
                 args.len()
             ));
         }
-        for (p, arg) in params.iter().zip(args.into_iter()) {
+        for (p, arg) in params.iter().zip(args) {
             match p {
                 FnParam::SelfParam { .. } => {
                     let key = self.alloc_slot(arg);
@@ -351,11 +351,11 @@ impl<'a> Interp<'a> {
         let _ = (&closure.ret_ty, &closure.body);
         self.frames.push(vec![HashMap::new()]);
         self.depth += 1;
-        let res = (|| -> R<MirValue> {
+        let res = {
             for (name, key) in &closure.captured {
                 self.current_scope_mut().insert(name.clone(), key.clone());
             }
-            for ((pname, _ty), arg) in closure.params.iter().zip(args.into_iter()) {
+            for ((pname, _ty), arg) in closure.params.iter().zip(args) {
                 let key = self.alloc_slot(arg);
                 self.current_scope_mut().insert(pname.name.clone(), key);
             }
@@ -364,7 +364,7 @@ impl<'a> Interp<'a> {
                 Err(Signal::Return(v)) => Ok(v),
                 Err(e) => Err(e),
             }
-        })();
+        };
         self.depth -= 1;
         self.frames.pop();
         res
@@ -978,7 +978,7 @@ impl<'a> Interp<'a> {
                         let rv = self.resolve_value(&raw[0])?;
                         let s = self.value_to_text(&rv);
                         let n = self.as_int(&raw[1])?;
-                        if n < 0 || n > 10_000_000 {
+                        if !(0..=10_000_000).contains(&n) {
                             return err(format!("`字串::重复` 的次数无效: {}", n));
                         }
                         return Ok(MirValue::Str(s.repeat(n as usize)));
@@ -1002,7 +1002,7 @@ impl<'a> Interp<'a> {
                             return err("`向量::重复` 需要 2 个参数");
                         }
                         let n = self.as_int(&raw[1])?;
-                        if n < 0 || n > 10_000_000 {
+                        if !(0..=10_000_000).contains(&n) {
                             return err(format!("`向量::重复` 的次数无效: {}", n));
                         }
                         return Ok(MirValue::Array(vec![raw[0].clone(); n as usize]));
@@ -1184,7 +1184,7 @@ impl<'a> Interp<'a> {
                 let v = self.eval_expr(value)?;
                 let craw = self.eval_expr(count)?;
                 let n = self.as_int(&craw)?;
-                if n < 0 || n > 10_000_000 {
+                if !(0..=10_000_000).contains(&n) {
                     return err(format!("数组重复长度无效: {}", n));
                 }
                 Ok(MirValue::Array(vec![v; n as usize]))

@@ -1,0 +1,80 @@
+{
+  "name": "xiuyu",
+  "displayName": "锈语 (Xiuyu)",
+  "description": "锈语 (Xiuyu) 中文系统级编程语言支持：语法高亮、括号与注释配置，以及 xiuyu-lsp 语言服务器驱动的实时中文诊断、补全、悬停与格式化。",
+  "version": "0.1.0",
+  "publisher": "xiuyu",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shuiyue-cmyk/xiuyu"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "xiuyu",
+    "锈语",
+    "chinese",
+    "系统级编程语言",
+    "lsp"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:xiuyu"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "xiuyu",
+        "aliases": [
+          "锈语",
+          "Xiuyu",
+          "xiuyu"
+        ],
+        "extensions": [
+          ".xy",
+          ".锈"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "xiuyu",
+        "scopeName": "source.xiuyu",
+        "path": "./syntaxes/xiuyu.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "锈语 (Xiuyu)",
+      "properties": {
+        "xiuyu.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否自动启动 xiuyu-lsp 语言服务器（实时中文诊断、自动补全、悬停提示与文档格式化）。"
+        },
+        "xiuyu.lsp.path": {
+          "type": "string",
+          "default": "xiuyu-lsp",
+          "description": "xiuyu-lsp 可执行文件路径。可填写绝对路径，或保持默认以从 PATH 中查找（先执行 `cargo build --release -p xiuyu-lsp`）。"
+        },
+        "xiuyu.lsp.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "在“输出 → 锈语语言服务器”面板中记录与 xiuyu-lsp 之间的 JSON-RPC 消息。"
+        }
+      }
+    }
+  }
+}
