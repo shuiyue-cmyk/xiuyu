@@ -15,6 +15,28 @@ use xiuyu_hir::TypeckOutput;
 
 const RUNTIME_C: &str = include_str!("c_runtime.c");
 
+/// 自举使用的内建全局函数（统一采用全局中文名；同时兼容 `标准::` 前缀写法）。
+const BOOTSTRAP_GLOBAL_FNS: &[&str] = &[
+    "命令行参数",
+    "读文件",
+    "写文件",
+    "调用命令",
+    "退出",
+    "整64转字串",
+    "字串转整64",
+];
+
+fn bootstrap_builtin_name(path: &Path) -> Option<&'static str> {
+    let segs = &path.segments;
+    let last = segs.last()?.ident.name.as_str();
+    let cand = BOOTSTRAP_GLOBAL_FNS.iter().copied().find(|&n| n == last)?;
+    if segs.len() == 1 || (segs.len() == 2 && segs[0].ident.name == "标准") {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
 /// 将锈语标识符编码为合法且纯 ASCII 的 C99 标识符。
 pub fn mangle_ident(name: &str) -> String {
     if name == "主" {
@@ -537,12 +559,22 @@ impl CGen {
 
     fn emit_lvalue_ptr(&mut self, expr: &Expr, out: &mut String) -> Result<String, String> {
         match &expr.kind {
-            ExprKind::Path(p) if p.segments.len() == 1 => {
-                let name = &p.segments[0].ident.name;
-                if let Some(b) = self.lookup_var(name) {
-                    return Ok(b.ptr_expr);
+            ExprKind::Path(p) => {
+                if p.segments.len() == 1 {
+                    let name = &p.segments[0].ident.name;
+                    if let Some(b) = self.lookup_var(name) {
+                        return Ok(b.ptr_expr);
+                    }
+                    if let Some(c) = self.global_map.get(name) {
+                        return Ok(format!("&{}", c));
+                    }
+                    let c = self.emit_path_expr(p, out)?;
+                    let t = self.fresh("tmp");
+                    writeln!(out, "XyVal {} = {};", t, c).unwrap();
+                    return Ok(format!("&{}", t));
                 }
-                if let Some(c) = self.global_map.get(name) {
+                let full = p.full_name();
+                if let Some(c) = self.global_map.get(&full) {
                     return Ok(format!("&{}", c));
                 }
                 let c = self.emit_path_expr(p, out)?;
@@ -608,9 +640,13 @@ impl CGen {
 
     fn emit_receiver_ptr(&mut self, expr: &Expr, out: &mut String) -> Result<String, String> {
         match &expr.kind {
-            ExprKind::Path(p) if p.segments.len() == 1 => {
-                let name = &p.segments[0].ident.name;
-                if self.lookup_var(name).is_some() || self.global_map.contains_key(name) {
+            ExprKind::Path(p) => {
+                if p.segments.len() == 1 {
+                    let name = &p.segments[0].ident.name;
+                    if self.lookup_var(name).is_some() || self.global_map.contains_key(name) {
+                        return self.emit_lvalue_ptr(expr, out);
+                    }
+                } else if self.global_map.contains_key(&p.full_name()) {
                     return self.emit_lvalue_ptr(expr, out);
                 }
                 let c = self.emit_expr(expr, out)?;
@@ -724,6 +760,14 @@ impl CGen {
                         b.lvalue, nargs, aptr
                     ));
                 }
+                if let Some(bname) = bootstrap_builtin_name(p) {
+                    return Ok(format!(
+                        "xy_builtin_fn({}, {}, {})",
+                        c_str_literal(bname),
+                        nargs,
+                        aptr
+                    ));
+                }
                 match name.as_str() {
                     "有" | "成功" | "失败" => {
                         if nargs != 1 {
@@ -757,6 +801,14 @@ impl CGen {
                 let full = p.full_name();
                 if let Some(fn_c) = self.fn_names.get(&full).cloned() {
                     return Ok(format!("{}({})", fn_c, arg_temps.join(", ")));
+                }
+                if let Some(bname) = bootstrap_builtin_name(p) {
+                    return Ok(format!(
+                        "xy_builtin_fn({}, {}, {})",
+                        c_str_literal(bname),
+                        nargs,
+                        aptr
+                    ));
                 }
                 let segs: Vec<&str> = p
                     .segments
@@ -1229,16 +1281,16 @@ impl CGen {
                 ))
             }
             ExprKind::Field { receiver, field } => {
-                let rv = self.emit_to_temp(receiver, out)?;
+                let base = self.emit_lvalue_ptr(receiver, out)?;
                 Ok(format!(
-                    "xy_field_read({}, {})",
-                    rv,
+                    "(*xy_field_ptr({}, {}))",
+                    base,
                     c_str_literal(&field.name)
                 ))
             }
             ExprKind::TupleIndex { receiver, index } => {
-                let rv = self.emit_to_temp(receiver, out)?;
-                Ok(format!("xy_tuple_get({}, {})", rv, index))
+                let base = self.emit_lvalue_ptr(receiver, out)?;
+                Ok(format!("(*xy_tuple_ptr({}, {}))", base, index))
             }
             ExprKind::Index { receiver, index } => {
                 let rv = self.emit_to_temp(receiver, out)?;
@@ -1959,8 +2011,9 @@ impl CGen {
             .iter()
             .find(|f| f.name == "主")
             .map(|f| f.c_name.clone());
-        out.push_str("int main(void) {\n");
+        out.push_str("int main(int argc, char** argv) {\n");
         out.push_str("    xy_init_console();\n");
+        out.push_str("    xy_init_args(argc, argv);\n");
         out.push_str("    xy_init_globals();\n");
         out.push_str("    xy_register_user_methods();\n");
         if let Some(m) = main_fn {
@@ -2122,19 +2175,23 @@ mod tests {
         std::env::temp_dir().join(format!("xiuyu_codegen_test_{}_{}.{}", pid, id, ext))
     }
 
-    fn compile_and_run(prog: &Program) -> (String, String, i32) {
+    fn compile_and_run_args(prog: &Program, args: &[&str]) -> (String, String, i32) {
         let c_src = emit_c99(prog, &TypeckOutput::default()).expect("C99 生成失败");
         let exe = unique_path("exe");
         compile_c99_to_binary(&c_src, &exe).unwrap_or_else(|e| {
             panic!("C99 编译失败: {}\n--- 源码 ---\n{}", e, c_src);
         });
-        let out = Command::new(&exe).output().expect("运行生成的程序失败");
+        let out = Command::new(&exe).args(args).output().expect("运行生成的程序失败");
         let _ = std::fs::remove_file(&exe);
         (
             String::from_utf8_lossy(&out.stdout).to_string(),
             String::from_utf8_lossy(&out.stderr).to_string(),
             out.status.code().unwrap_or(-1),
         )
+    }
+
+    fn compile_and_run(prog: &Program) -> (String, String, i32) {
+        compile_and_run_args(prog, &[])
     }
 
     fn run_ok(prog: &Program) -> String {
@@ -2154,7 +2211,8 @@ mod tests {
         assert!(c.contains("XiuyuStr"));
         assert!(c.contains("SetConsoleOutputCP(65001)"));
         assert!(c.contains("XiuyuVecI64"));
-        assert!(c.contains("int main(void)"));
+        assert!(c.contains("int main(int argc, char** argv)"));
+        assert!(c.contains("xy_init_args(argc, argv);"));
         assert!(c.contains("xy_main"));
         assert!(!c.contains("主("));
     }
@@ -3291,5 +3349,729 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "gcc 编译失败: {}", stderr);
         assert!(stderr.trim().is_empty(), "存在编译警告:\n{}", stderr);
+    }
+
+    #[test]
+    fn test_bootstrap_builtin_global_calls_emit_xy_builtin_fn() {
+        let prog = program(vec![main_item(block(
+            vec![
+                stmt_let("参数", false, Some(call("命令行参数", vec![], 10)), 11),
+                stmt_let(
+                    "读取",
+                    false,
+                    Some(call("读文件", vec![str_lit("a.txt", 12)], 13)),
+                    14,
+                ),
+                stmt_let(
+                    "写入",
+                    false,
+                    Some(call(
+                        "写文件",
+                        vec![str_lit("a.txt", 15), str_lit("内容", 16)],
+                        17,
+                    )),
+                    18,
+                ),
+                stmt_let(
+                    "状态",
+                    false,
+                    Some(call(
+                        "调用命令",
+                        vec![
+                            str_lit("gcc", 19),
+                            macro_call("向量", vec![str_lit("--version", 20)], 21),
+                        ],
+                        22,
+                    )),
+                    23,
+                ),
+                stmt_let(
+                    "转串",
+                    false,
+                    Some(call("整64转字串", vec![int(42, 24)], 25)),
+                    26,
+                ),
+                stmt_let(
+                    "转数",
+                    false,
+                    Some(call("字串转整64", vec![str_lit("42", 27)], 28)),
+                    29,
+                ),
+                stmt_expr(call("退出", vec![int(0, 30)], 31), 32),
+            ],
+            None,
+            33,
+        ))]);
+        let c = emit_c99(&prog, &TypeckOutput::default()).unwrap();
+        let user_part = c
+            .split("/* ===== 锈语生成代码 ===== */")
+            .nth(1)
+            .expect("缺少生成代码分隔标记");
+        assert!(
+            user_part.is_ascii(),
+            "生成的用户代码与标识符应保持纯 ASCII"
+        );
+        assert!(c.contains("int main(int argc, char** argv)"));
+        let init_pos = c
+            .find("xy_init_args(argc, argv);")
+            .expect("缺少 xy_init_args 调用");
+        let globals_pos = c
+            .find("xy_init_globals();")
+            .expect("缺少 xy_init_globals 调用");
+        assert!(init_pos < globals_pos, "xy_init_args 应在全局变量初始化前调用");
+        assert!(c.contains(&format!(
+            "xy_builtin_fn({}, 0, (XyVal*)0)",
+            c_str_literal("命令行参数")
+        )));
+        for name in [
+            "读文件",
+            "写文件",
+            "调用命令",
+            "整64转字串",
+            "字串转整64",
+            "退出",
+        ] {
+            assert!(
+                c.contains(&format!("xy_builtin_fn({}, ", c_str_literal(name))),
+                "缺少内建全局调用 `{}`",
+                name
+            );
+        }
+        assert!(c.contains(&format!(
+            "xy_builtin_fn({}, 1, (XyVal[]){{",
+            c_str_literal("读文件")
+        )));
+        assert!(c.contains(&format!(
+            "xy_builtin_fn({}, 2, (XyVal[]){{",
+            c_str_literal("写文件")
+        )));
+    }
+
+    #[test]
+    fn test_bootstrap_string_methods_dispatch_and_in_place_field_receiver() {
+        let prog = program(vec![
+            struct_item("缓冲", vec![("内容", "字串")], 1),
+            main_item(block(
+                vec![
+                    stmt_let(
+                        "s",
+                        true,
+                        Some(call("字串::从", vec![str_lit("abc", 10)], 11)),
+                        12,
+                    ),
+                    stmt_let(
+                        "n",
+                        false,
+                        Some(method(path_expr("s", 13), "字节长", vec![], 14)),
+                        15,
+                    ),
+                    stmt_let(
+                        "b",
+                        false,
+                        Some(method(path_expr("s", 16), "按字节取", vec![int(1, 17)], 18)),
+                        19,
+                    ),
+                    stmt_let(
+                        "sub",
+                        false,
+                        Some(method(
+                            path_expr("s", 20),
+                            "切片",
+                            vec![int(0, 21), int(2, 22)],
+                            23,
+                        )),
+                        24,
+                    ),
+                    stmt_expr(
+                        method(path_expr("s", 25), "推入字节", vec![int(65, 26)], 27),
+                        28,
+                    ),
+                    stmt_let(
+                        "eq",
+                        false,
+                        Some(method(
+                            path_expr("s", 29),
+                            "等于",
+                            vec![str_lit("abcA", 30)],
+                            31,
+                        )),
+                        32,
+                    ),
+                    stmt_let(
+                        "buf",
+                        true,
+                        Some(struct_lit(
+                            "缓冲",
+                            vec![("内容", path_expr("s", 33))],
+                            34,
+                        )),
+                        35,
+                    ),
+                    stmt_expr(
+                        method(
+                            field(path_expr("buf", 36), "内容", 37),
+                            "推入字节",
+                            vec![int(66, 38)],
+                            39,
+                        ),
+                        40,
+                    ),
+                    stmt_let(
+                        "副本",
+                        false,
+                        Some(field(path_expr("buf", 42), "内容", 43)),
+                        44,
+                    ),
+                ],
+                None,
+                41,
+            )),
+        ]);
+        let c = emit_c99(&prog, &TypeckOutput::default()).unwrap();
+        let user_part = c
+            .split("/* ===== 锈语生成代码 ===== */")
+            .nth(1)
+            .expect("缺少生成代码分隔标记");
+        for m in ["字节长", "按字节取", "切片", "推入字节", "等于"] {
+            assert!(
+                user_part.contains(&format!("{}, ", c_str_literal(m))),
+                "缺少运行时方法分派 `{}`",
+                m
+            );
+        }
+        assert!(
+            user_part.contains("xy_field_ptr("),
+            "结构体字段上的方法接收者必须获取原地字段指针"
+        );
+        assert!(
+            user_part.contains("xy_call_method(xy_fp"),
+            "字段方法调用应传入原地字段指针变量，而非临时拷贝:\n{}",
+            user_part
+        );
+        assert!(
+            user_part.contains(&format!("{}, 1, ", c_str_literal("推入字节"))),
+            "缺少 `推入字节` 单参数分派"
+        );
+        assert!(
+            user_part.contains("(*xy_field_ptr("),
+            "字段读取应基于指针解引用，避免多余的值拷贝"
+        );
+    }
+
+    #[test]
+    fn test_struct_vec_field_in_place_mutation_index_and_refs() {
+        let add = fn_decl(
+            "添加",
+            vec![param_self(true, true, 1), param_typed("值", false, "整64", 2)],
+            None,
+            block(
+                vec![
+                    stmt_expr(
+                        assign(
+                            Some(BinOp::Add),
+                            field(self_expr(10), "编号", 11),
+                            int(1, 12),
+                            13,
+                        ),
+                        14,
+                    ),
+                    stmt_expr(
+                        method(
+                            field(self_expr(15), "子", 16),
+                            "推入",
+                            vec![path_expr("值", 17)],
+                            18,
+                        ),
+                        19,
+                    ),
+                ],
+                None,
+                20,
+            ),
+            21,
+        );
+        let read_child = fn_decl(
+            "取子",
+            vec![param_self(true, false, 1), param_typed("索引", false, "整64", 2)],
+            Some("整64"),
+            block(
+                vec![stmt_expr(
+                    ret(
+                        Some(index(
+                            field(self_expr(10), "子", 11),
+                            path_expr("索引", 12),
+                            13,
+                        )),
+                        14,
+                    ),
+                    15,
+                )],
+                None,
+                16,
+            ),
+            17,
+        );
+        let inc_node = fn_item(
+            "增节点",
+            vec![param_typed("节点", false, "&可变 节点", 1)],
+            None,
+            block(
+                vec![
+                    stmt_expr(
+                        assign(
+                            Some(BinOp::Add),
+                            field(path_expr("节点", 10), "编号", 11),
+                            int(100, 12),
+                            13,
+                        ),
+                        14,
+                    ),
+                    stmt_expr(
+                        method(
+                            field(path_expr("节点", 15), "子", 16),
+                            "推入",
+                            vec![int(9, 17)],
+                            18,
+                        ),
+                        19,
+                    ),
+                ],
+                None,
+                20,
+            ),
+            21,
+        );
+        let add_num = fn_item(
+            "加数",
+            vec![
+                param_typed("目标", false, "&可变 整64", 1),
+                param_typed("增量", false, "整64", 2),
+            ],
+            None,
+            block(
+                vec![stmt_expr(
+                    assign(
+                        Some(BinOp::Add),
+                        deref(path_expr("目标", 10), 11),
+                        path_expr("增量", 12),
+                        13,
+                    ),
+                    14,
+                )],
+                None,
+                15,
+            ),
+            16,
+        );
+        let prog = program(vec![
+            struct_item("节点", vec![("编号", "整64"), ("子", "向量<整64>")], 1),
+            impl_item("节点", vec![add, read_child], 2),
+            inc_node,
+            add_num,
+            main_item(block(
+                vec![
+                    stmt_let("列表", true, Some(call("向量::新建", vec![], 10)), 11),
+                    stmt_expr(
+                        method(
+                            path_expr("列表", 12),
+                            "推入",
+                            vec![struct_lit(
+                                "节点",
+                                vec![
+                                    ("编号", int(0, 13)),
+                                    ("子", macro_call("向量", vec![], 14)),
+                                ],
+                                15,
+                            )],
+                            16,
+                        ),
+                        17,
+                    ),
+                    stmt_expr(
+                        method(
+                            index(path_expr("列表", 20), int(0, 21), 22),
+                            "添加",
+                            vec![int(7, 23)],
+                            24,
+                        ),
+                        25,
+                    ),
+                    stmt_expr(
+                        method(
+                            field(index(path_expr("列表", 26), int(0, 27), 28), "子", 29),
+                            "推入",
+                            vec![int(8, 30)],
+                            31,
+                        ),
+                        32,
+                    ),
+                    stmt_expr(
+                        assign(
+                            None,
+                            field(index(path_expr("列表", 33), int(0, 34), 35), "编号", 36),
+                            int(20, 37),
+                            38,
+                        ),
+                        39,
+                    ),
+                    stmt_expr(
+                        call(
+                            "增节点",
+                            vec![ref_expr(
+                                true,
+                                index(path_expr("列表", 40), int(0, 41), 42),
+                                43,
+                            )],
+                            44,
+                        ),
+                        45,
+                    ),
+                    stmt_expr(
+                        call(
+                            "加数",
+                            vec![
+                                ref_expr(
+                                    true,
+                                    field(
+                                        index(path_expr("列表", 46), int(0, 47), 48),
+                                        "编号",
+                                        49,
+                                    ),
+                                    50,
+                                ),
+                                int(5, 51),
+                            ],
+                            52,
+                        ),
+                        53,
+                    ),
+                    println_call(
+                        vec![
+                            str_lit("{} {} {} {}", 60),
+                            method(
+                                index(path_expr("列表", 61), int(0, 62), 63),
+                                "取子",
+                                vec![int(0, 64)],
+                                65,
+                            ),
+                            method(
+                                index(path_expr("列表", 66), int(0, 67), 68),
+                                "取子",
+                                vec![int(1, 69)],
+                                70,
+                            ),
+                            method(
+                                index(path_expr("列表", 71), int(0, 72), 73),
+                                "取子",
+                                vec![int(2, 74)],
+                                75,
+                            ),
+                            field(index(path_expr("列表", 76), int(0, 77), 78), "编号", 79),
+                        ],
+                        80,
+                    ),
+                    println_call(
+                        vec![
+                            str_lit("{}", 81),
+                            index(
+                                field(index(path_expr("列表", 82), int(0, 83), 84), "子", 85),
+                                int(2, 86),
+                                87,
+                            ),
+                        ],
+                        88,
+                    ),
+                ],
+                None,
+                90,
+            )),
+        ]);
+        assert_eq!(run_ok(&prog), "7 8 9 125\n9\n");
+    }
+
+    #[test]
+    fn test_large_program_compiles() {
+        let mut items = Vec::new();
+        for i in 0..150usize {
+            let name = format!("函数{}", i);
+            let body = block(
+                vec![stmt_expr(
+                    ret(
+                        Some(binary(
+                            BinOp::Add,
+                            path_expr("x", 10),
+                            int(i as i128, 11),
+                            12,
+                        )),
+                        13,
+                    ),
+                    14,
+                )],
+                None,
+                15,
+            );
+            items.push(fn_item(
+                &name,
+                vec![param_typed("x", false, "整64", 1)],
+                Some("整64"),
+                body,
+                0,
+            ));
+        }
+        let mut stmts = vec![stmt_let("汇总", true, Some(int(0, 10)), 11)];
+        for i in 0..1000usize {
+            let fname = format!("函数{}", i % 150);
+            stmts.push(stmt_expr(
+                assign(
+                    Some(BinOp::Add),
+                    path_expr("汇总", 20),
+                    call(&fname, vec![int(i as i128, 21)], 22),
+                    23,
+                ),
+                24,
+            ));
+        }
+        stmts.push(println_call(
+            vec![str_lit("{}", 30), path_expr("汇总", 31)],
+            32,
+        ));
+        items.push(main_item(block(stmts, None, 40)));
+        let prog = program(items);
+        let c_src = emit_c99(&prog, &TypeckOutput::default()).expect("大程序 C99 生成失败");
+        let exe = unique_path("exe");
+        compile_c99_to_binary(&c_src, &exe).unwrap_or_else(|e| {
+            panic!("大程序 C99 编译失败: {}", e);
+        });
+        let out = Command::new(&exe).output().expect("运行大程序失败");
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(out.status.code().unwrap_or(-1), 0);
+        let expected: i128 = (0..1000usize).map(|i| i as i128 + (i % 150) as i128).sum();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected.to_string()
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_builtins_and_string_methods_runtime() {
+        let path = unique_path("txt");
+        let path_str = path.to_string_lossy().to_string();
+        let (cmd_prog, cmd_args, cmd_pos) = if cfg!(windows) {
+            (
+                "cmd",
+                vec![
+                    str_lit("/C", 170),
+                    str_lit("exit", 171),
+                    str_lit("7", 172),
+                ],
+                173,
+            )
+        } else {
+            (
+                "sh",
+                vec![str_lit("-c", 170), str_lit("exit 7", 171)],
+                172,
+            )
+        };
+        let prog = program(vec![main_item(block(
+            vec![
+                stmt_let(
+                    "写结果",
+                    false,
+                    Some(call(
+                        "写文件",
+                        vec![str_lit(&path_str, 1), str_lit("你好世界", 2)],
+                        3,
+                    )),
+                    4,
+                ),
+                stmt_let(
+                    "读结果",
+                    false,
+                    Some(call("读文件", vec![str_lit(&path_str, 5)], 6)),
+                    7,
+                ),
+                stmt_let(
+                    "内容",
+                    false,
+                    Some(method(path_expr("读结果", 8), "解包", vec![], 9)),
+                    10,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {} {}", 11),
+                        method(path_expr("内容", 12), "字节长", vec![], 13),
+                        method(path_expr("内容", 14), "按字节取", vec![int(0, 15)], 16),
+                        method(path_expr("内容", 17), "按字节取", vec![int(99, 18)], 19),
+                        method(
+                            path_expr("内容", 20),
+                            "切片",
+                            vec![int(0, 21), int(6, 22)],
+                            23,
+                        ),
+                    ],
+                    24,
+                ),
+                println_call(
+                    vec![
+                        str_lit("切片=[{}] 等于={} {}", 25),
+                        method(
+                            path_expr("内容", 26),
+                            "切片",
+                            vec![int(0, 27), int(1, 28)],
+                            29,
+                        ),
+                        method(
+                            path_expr("内容", 30),
+                            "等于",
+                            vec![str_lit("你好世界", 31)],
+                            32,
+                        ),
+                        method(
+                            path_expr("内容", 33),
+                            "等于",
+                            vec![str_lit("你好", 34)],
+                            35,
+                        ),
+                    ],
+                    36,
+                ),
+                stmt_let(
+                    "可变串",
+                    true,
+                    Some(call("字串::从", vec![str_lit("abc", 37)], 38)),
+                    39,
+                ),
+                stmt_expr(
+                    method(path_expr("可变串", 40), "推入字节", vec![int(65, 41)], 42),
+                    43,
+                ),
+                stmt_expr(
+                    method(path_expr("可变串", 44), "推入字节", vec![int(300, 45)], 46),
+                    47,
+                ),
+                stmt_expr(
+                    method(path_expr("可变串", 48), "推入字节", vec![int(-1, 49)], 50),
+                    51,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {}", 52),
+                        path_expr("可变串", 53),
+                        method(
+                            path_expr("可变串", 54),
+                            "等于",
+                            vec![str_lit("abcA", 55)],
+                            56,
+                        ),
+                    ],
+                    57,
+                ),
+                stmt_let(
+                    "数字串",
+                    false,
+                    Some(call("整64转字串", vec![int(-12345, 58)], 59)),
+                    60,
+                ),
+                stmt_let(
+                    "解析值",
+                    false,
+                    Some(call("字串转整64", vec![str_lit("-12345", 61)], 62)),
+                    63,
+                ),
+                stmt_let(
+                    "坏值",
+                    false,
+                    Some(call("字串转整64", vec![str_lit("12x", 64)], 65)),
+                    66,
+                ),
+                stmt_let(
+                    "溢值",
+                    false,
+                    Some(call(
+                        "字串转整64",
+                        vec![str_lit("999999999999999999999999999", 67)],
+                        68,
+                    )),
+                    69,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {} {}", 70),
+                        path_expr("数字串", 71),
+                        path_expr("解析值", 72),
+                        path_expr("坏值", 73),
+                        path_expr("溢值", 74),
+                    ],
+                    75,
+                ),
+                stmt_let(
+                    "参数",
+                    false,
+                    Some(call("命令行参数", vec![], 76)),
+                    77,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {}", 78),
+                        method(path_expr("参数", 79), "长度", vec![], 80),
+                        index(path_expr("参数", 81), int(1, 82), 83),
+                        index(path_expr("参数", 84), int(2, 85), 86),
+                    ],
+                    87,
+                ),
+                stmt_let(
+                    "命令状态",
+                    false,
+                    Some(call(
+                        "调用命令",
+                        vec![str_lit(cmd_prog, 160), macro_call("向量", cmd_args, cmd_pos)],
+                        161,
+                    )),
+                    162,
+                ),
+                stmt_let(
+                    "缺失状态",
+                    false,
+                    Some(call(
+                        "调用命令",
+                        vec![
+                            str_lit("xiuyu_no_such_program_xyz", 163),
+                            macro_call("向量", vec![], 164),
+                        ],
+                        165,
+                    )),
+                    166,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {}", 167),
+                        path_expr("命令状态", 168),
+                        path_expr("缺失状态", 169),
+                    ],
+                    174,
+                ),
+            ],
+            None,
+            180,
+        ))]);
+        let (stdout, stderr, code) = compile_and_run_args(&prog, &["甲", "乙"]);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 0, "stderr: {}", stderr);
+        assert_eq!(
+            stdout,
+            "12 228 -1 你好\n切片=[] 等于=真 假\nabcA 真\n-12345 -12345 0 0\n3 甲 乙\n7 -1\n"
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_exit_builtin_runtime() {
+        let prog = program(vec![main_item(block(
+            vec![stmt_expr(call("退出", vec![int(7, 10)], 11), 12)],
+            None,
+            13,
+        ))]);
+        let (_, _, code) = compile_and_run(&prog);
+        assert_eq!(code, 7);
     }
 }

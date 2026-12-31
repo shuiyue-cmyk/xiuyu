@@ -676,6 +676,54 @@ fn register_builtins(hir: &mut HirProgram) {
         )),
     };
 
+    // 全局内建函数（自举标准库接口，均为普通全局函数）。
+    {
+        let mut add_fn = |name: &str, params: Vec<(&str, Type)>, ret: Type| {
+            hir.functions.insert(
+                name.to_string(),
+                FnSig {
+                    name: name.to_string(),
+                    params: params
+                        .into_iter()
+                        .map(|(n, t)| (n.to_string(), t))
+                        .collect(),
+                    ret,
+                    has_self: false,
+                    self_is_mut: false,
+                    span: Span::DUMMY,
+                },
+            );
+        };
+        let string_ty = || Type::String;
+        let vec_string_ty = || Type::Vec(Box::new(Type::String));
+        let result_string_string = || {
+            Type::Result(Box::new(Type::String), Box::new(Type::String))
+        };
+        add_fn("命令行参数", Vec::new(), vec_string_ty());
+        add_fn(
+            "读文件",
+            vec![("路径", string_ty())],
+            result_string_string(),
+        );
+        add_fn(
+            "写文件",
+            vec![("路径", string_ty()), ("内容", string_ty())],
+            Type::Result(Box::new(Type::Unit), Box::new(Type::String)),
+        );
+        add_fn(
+            "调用命令",
+            vec![("程序", string_ty()), ("参数", vec_string_ty())],
+            i64_ty.clone(),
+        );
+        add_fn("退出", vec![("码", i64_ty.clone())], unit_ty.clone());
+        add_fn("整64转字串", vec![("值", i64_ty.clone())], Type::String);
+        add_fn(
+            "字串转整64",
+            vec![("文本", string_ty())],
+            i64_ty.clone(),
+        );
+    }
+
     let mut add = |key: (&str, &str),
                    params: Vec<(&str, Type)>,
                    ret: Type,
@@ -753,6 +801,45 @@ fn register_builtins(hir: &mut HirProgram) {
         ("字串", "转小写"),
         vec![("自身", string_ref())],
         Type::String,
+        true,
+        false,
+    );
+    add(
+        ("字串", "字节长"),
+        vec![("自身", string_ref())],
+        i64_ty.clone(),
+        true,
+        false,
+    );
+    add(
+        ("字串", "按字节取"),
+        vec![("自身", string_ref()), ("索引", i64_ty.clone())],
+        i64_ty.clone(),
+        true,
+        false,
+    );
+    add(
+        ("字串", "切片"),
+        vec![
+            ("自身", string_ref()),
+            ("起", i64_ty.clone()),
+            ("止", i64_ty.clone()),
+        ],
+        Type::String,
+        true,
+        false,
+    );
+    add(
+        ("字串", "推入字节"),
+        vec![("自身", string_mut_ref()), ("字节", i64_ty.clone())],
+        unit_ty.clone(),
+        true,
+        true,
+    );
+    add(
+        ("字串", "等于"),
+        vec![("自身", string_ref()), ("其他", Type::String)],
+        bool_ty.clone(),
         true,
         false,
     );
@@ -1644,5 +1731,141 @@ mod tests {
         };
         assert!(matches!(stmt.kind, StmtKind::Let { .. }));
         assert!(path("主").last_name() == Some("主"));
+    }
+
+    #[test]
+    fn registers_bootstrap_global_functions() {
+        let program = Program {
+            items: vec![item(
+                ItemKind::Fn(fn_item("主", Vec::new(), None, Some(empty_block()))),
+                0,
+                20,
+            )],
+            span: sp(0, 20),
+        };
+        let (hir, diags) = resolve_program(&program);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+        let i64_ty = Type::Int(IntWidth::I64);
+        let string = Type::String;
+        let vec_string = Type::Vec(Box::new(Type::String));
+        let result_string_string =
+            Type::Result(Box::new(Type::String), Box::new(Type::String));
+        let result_unit_string = Type::Result(Box::new(Type::Unit), Box::new(Type::String));
+
+        let assert_fn = |name: &str, params: Vec<Type>, ret: Type| {
+            let sig = hir
+                .functions
+                .get(name)
+                .unwrap_or_else(|| panic!("缺少内建全局函数 `{name}`"));
+            assert!(!sig.has_self, "内建全局函数 `{name}` 不应带自身参数");
+            assert!(!sig.self_is_mut, "内建全局函数 `{name}` 不应为可变自身");
+            assert_eq!(
+                sig.params.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+                params,
+                "函数 `{name}` 的参数类型不匹配"
+            );
+            assert_eq!(sig.ret, ret, "函数 `{name}` 的返回类型不匹配");
+        };
+
+        assert_fn("命令行参数", vec![], vec_string.clone());
+        assert_fn("读文件", vec![string.clone()], result_string_string);
+        assert_fn(
+            "写文件",
+            vec![string.clone(), string.clone()],
+            result_unit_string,
+        );
+        assert_fn(
+            "调用命令",
+            vec![string.clone(), vec_string],
+            i64_ty.clone(),
+        );
+        assert_fn("退出", vec![i64_ty.clone()], Type::Unit);
+        assert_fn("整64转字串", vec![i64_ty.clone()], string.clone());
+        assert_fn("字串转整64", vec![string], i64_ty);
+    }
+
+    #[test]
+    fn registers_string_byte_methods() {
+        let program = Program {
+            items: Vec::new(),
+            span: sp(0, 0),
+        };
+        let (hir, diags) = resolve_program(&program);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+        let i64_ty = Type::Int(IntWidth::I64);
+        let string_ref = Type::Ref {
+            is_mut: false,
+            inner: Box::new(Type::String),
+        };
+        let string_mut_ref = Type::Ref {
+            is_mut: true,
+            inner: Box::new(Type::String),
+        };
+
+        let byte_len = &hir.methods[&("字串".to_string(), "字节长".to_string())];
+        assert!(byte_len.has_self);
+        assert!(!byte_len.self_is_mut);
+        assert_eq!(
+            byte_len.params,
+            vec![("自身".to_string(), string_ref.clone())]
+        );
+        assert_eq!(byte_len.ret, i64_ty);
+
+        let byte_at = &hir.methods[&("字串".to_string(), "按字节取".to_string())];
+        assert!(byte_at.has_self);
+        assert!(!byte_at.self_is_mut);
+        assert_eq!(
+            byte_at.params,
+            vec![
+                ("自身".to_string(), string_ref.clone()),
+                ("索引".to_string(), i64_ty.clone()),
+            ]
+        );
+        assert_eq!(byte_at.ret, i64_ty);
+
+        let slice = &hir.methods[&("字串".to_string(), "切片".to_string())];
+        assert!(slice.has_self);
+        assert!(!slice.self_is_mut);
+        assert_eq!(
+            slice.params,
+            vec![
+                ("自身".to_string(), string_ref.clone()),
+                ("起".to_string(), i64_ty.clone()),
+                ("止".to_string(), i64_ty.clone()),
+            ]
+        );
+        assert_eq!(slice.ret, Type::String);
+
+        let push_byte = &hir.methods[&("字串".to_string(), "推入字节".to_string())];
+        assert!(push_byte.has_self);
+        assert!(push_byte.self_is_mut);
+        assert_eq!(
+            push_byte.params,
+            vec![
+                ("自身".to_string(), string_mut_ref),
+                ("字节".to_string(), i64_ty.clone()),
+            ]
+        );
+        assert_eq!(push_byte.ret, Type::Unit);
+
+        let equals = &hir.methods[&("字串".to_string(), "等于".to_string())];
+        assert!(equals.has_self);
+        assert!(!equals.self_is_mut);
+        assert_eq!(
+            equals.params,
+            vec![
+                ("自身".to_string(), string_ref),
+                ("其他".to_string(), Type::String),
+            ]
+        );
+        assert_eq!(equals.ret, Type::Bool);
+
+        // 保留原有字串方法
+        assert!(hir.methods.contains_key(&("字串".to_string(), "追加".to_string())));
+        assert!(hir.methods.contains_key(&("字串".to_string(), "长度".to_string())));
+        assert!(hir.methods.contains_key(&("字串".to_string(), "克隆".to_string())));
+        assert!(hir.methods.contains_key(&("字串".to_string(), "包含".to_string())));
     }
 }

@@ -10,6 +10,81 @@ use xiuyu_ast::*;
 use xiuyu_hir::resolve::impl_target_key;
 use xiuyu_hir::{FloatWidth, IntWidth, Type, TypeckOutput};
 
+/// 纯标准库运行时辅助函数：为自举阶段所需的内建全局函数与字串字节方法提供实现。
+const BUILTIN_HELPERS: &str = r#"fn __xy_args() -> Vec<String> {
+    std::env::args().collect()
+}
+
+fn __xy_read_file(path: impl AsRef<str>) -> Result<String, String> {
+    let path = path.as_ref();
+    std::fs::read_to_string(path).map_err(|e| format!("无法读取文件 `{}`：{}", path, e))
+}
+
+fn __xy_write_file(path: impl AsRef<str>, content: impl AsRef<str>) -> Result<(), String> {
+    let path = path.as_ref();
+    std::fs::write(path, content.as_ref()).map_err(|e| format!("无法写入文件 `{}`：{}", path, e))
+}
+
+fn __xy_exec(program: impl AsRef<str>, args: impl AsRef<[String]>) -> i64 {
+    match std::process::Command::new(program.as_ref())
+        .args(args.as_ref())
+        .status()
+    {
+        Ok(status) => status.code().map(|c| c as i64).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+fn __xy_exit(code: i64) {
+    std::process::exit(code as i32)
+}
+
+fn __xy_i64_to_string(value: i64) -> String {
+    value.to_string()
+}
+
+fn __xy_string_to_i64(text: impl AsRef<str>) -> i64 {
+    text.as_ref().trim().parse::<i64>().unwrap_or(0)
+}
+
+fn __xy_str_byte_len(text: impl AsRef<str>) -> i64 {
+    text.as_ref().len() as i64
+}
+
+fn __xy_str_byte_at(text: impl AsRef<str>, index: i64) -> i64 {
+    if index < 0 {
+        return -1;
+    }
+    text.as_ref()
+        .as_bytes()
+        .get(index as usize)
+        .map(|&b| b as i64)
+        .unwrap_or(-1)
+}
+
+fn __xy_str_slice(text: impl AsRef<str>, start: i64, end: i64) -> String {
+    if start < 0 || end < 0 || start > end {
+        return String::new();
+    }
+    let text = text.as_ref();
+    match text.get(start as usize..end as usize) {
+        Some(part) => part.to_string(),
+        None => String::new(),
+    }
+}
+
+fn __xy_str_push_byte(text: &mut String, byte: i64) {
+    if (0..=127).contains(&byte) {
+        text.push(byte as u8 as char);
+    }
+}
+
+fn __xy_str_eq(a: impl AsRef<str>, b: impl AsRef<str>) -> bool {
+    a.as_ref() == b.as_ref()
+}
+
+"#;
+
 pub fn emit_rust(program: &Program, typed: &TypeckOutput) -> Result<String, String> {
     let (fn_params, method_params, enum_params, struct_fields) = collect_program_meta(program);
     let gen = RustGen {
@@ -21,6 +96,7 @@ pub fn emit_rust(program: &Program, typed: &TypeckOutput) -> Result<String, Stri
     };
     let mut out = String::new();
     out.push_str("#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, unused_variables, unused_mut, unused_parens, unreachable_code)]\n\n");
+    out.push_str(BUILTIN_HELPERS);
     for item in &program.items {
         gen.emit_item(item, &mut out, 0)?;
         out.push('\n');
@@ -240,7 +316,8 @@ fn ctor_kind(callee: &Expr) -> Option<&'static str> {
 fn is_builtin_method_name(m: &str) -> bool {
     matches!(
         m,
-        "长度" | "字节长度" | "克隆" | "追加" | "包含" | "为空" | "推入" | "弹出"
+        "长度" | "字节长度" | "字节长" | "按字节取" | "切片" | "推入字节" | "等于"
+            | "克隆" | "追加" | "包含" | "为空" | "推入" | "弹出"
             | "获取" | "清空" | "清除" | "移除" | "插入" | "反转" | "排序" | "首"
             | "尾" | "连接" | "是有" | "是无" | "解包" | "解包或" | "解包错"
             | "是成功" | "是失败" | "转大写" | "转小写" | "分割" | "替换"
@@ -872,11 +949,18 @@ impl<'a> RustGen<'a> {
             },
             Type::Vec(inner) => match &expr.kind {
                 ExprKind::MacroCall { name, args } if name.name == "向量" => {
-                    let parts: Vec<String> = args
-                        .iter()
-                        .map(|a| self.coerce_expr(a, inner))
-                        .collect();
-                    format!("vec![{}]", parts.join(", "))
+                    if args.is_empty() {
+                        format!(
+                            "Vec::<{}>::new()",
+                            hir_type_to_rust(inner).unwrap_or_else(|| "_".to_string())
+                        )
+                    } else {
+                        let parts: Vec<String> = args
+                            .iter()
+                            .map(|a| self.coerce_expr(a, inner))
+                            .collect();
+                        format!("vec![{}]", parts.join(", "))
+                    }
                 }
                 ExprKind::Array(elems) => {
                     let parts: Vec<String> = elems
@@ -1345,6 +1429,37 @@ impl<'a> RustGen<'a> {
             .join("::")
     }
 
+    fn emit_builtin_global_call(&self, name: &str, args: &[Expr]) -> Option<String> {
+        match (name, args.len()) {
+            ("命令行参数", 0) => Some("__xy_args()".to_string()),
+            ("读文件", 1) => Some(format!("__xy_read_file(&({}))", self.expr_str(&args[0]))),
+            ("写文件", 2) => Some(format!(
+                "__xy_write_file(&({}), &({}))",
+                self.expr_str(&args[0]),
+                self.expr_str(&args[1])
+            )),
+            ("调用命令", 2) => {
+                let program = self.expr_str(&args[0]);
+                let vec_ty = Type::Vec(Box::new(Type::String));
+                let arg_list = self.coerce_expr(&args[1], &vec_ty);
+                Some(format!("__xy_exec(&({}), &({}))", program, arg_list))
+            }
+            ("退出", 1) => Some(format!(
+                "__xy_exit(({}) as i64)",
+                self.expr_str(&args[0])
+            )),
+            ("整64转字串", 1) => Some(format!(
+                "__xy_i64_to_string(({}) as i64)",
+                self.expr_str(&args[0])
+            )),
+            ("字串转整64", 1) => Some(format!(
+                "__xy_string_to_i64(&({}))",
+                self.expr_str(&args[0])
+            )),
+            _ => None,
+        }
+    }
+
     fn atom(&self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::IntLit(_)
@@ -1460,6 +1575,15 @@ impl<'a> RustGen<'a> {
             }
             ExprKind::Deref(inner) => format!("(*{})", self.atom(inner)),
             ExprKind::Call { callee, args } => {
+                if let ExprKind::Path(p) = &callee.kind {
+                    if p.segments.len() == 1 {
+                        if let Some(builtin) = self
+                            .emit_builtin_global_call(&p.segments[0].ident.name, args)
+                        {
+                            return builtin;
+                        }
+                    }
+                }
                 let c = match &callee.kind {
                     ExprKind::Path(p) => self.map_expr_path(p),
                     _ => self.atom(callee),
@@ -1798,6 +1922,33 @@ impl<'a> RustGen<'a> {
                 }
             }
             "字节长度" => format!("{}.len() as i64", recv),
+            "字节长" => format!("{}.len() as i64", recv),
+            "按字节取" => format!(
+                "__xy_str_byte_at(&({}), ({}) as i64)",
+                recv,
+                arg0.unwrap_or_default()
+            ),
+            "切片" => {
+                let a0 = arg0.unwrap_or_default();
+                let a1 = arg1.unwrap_or_default();
+                format!(
+                    "__xy_str_slice(&({}), ({}) as i64, ({}) as i64)",
+                    recv, a0, a1
+                )
+            }
+            "推入字节" => {
+                let a0 = arg0.unwrap_or_default();
+                let target = match recv_ty {
+                    Some(Type::Ref { is_mut: true, .. }) => format!("&mut *({})", recv),
+                    _ => format!("&mut {}", recv),
+                };
+                format!("__xy_str_push_byte({}, ({}) as i64)", target, a0)
+            }
+            "等于" => format!(
+                "__xy_str_eq(&({}), &({}))",
+                recv,
+                arg0.unwrap_or_default()
+            ),
             "克隆" => format!("{}.clone()", recv),
             "追加" => {
                 let a = match &arg0 {
@@ -2594,6 +2745,369 @@ mod tests {
             )),
         ]);
         assert_eq!(run_ok(&prog), "5 9\n你好，锈语\nabc\n42 100\n3\n");
+    }
+
+    #[test]
+    fn test_rust_builtin_helpers_and_mappings() {
+        let prog = program(vec![main_item(block(
+            vec![
+                stmt_let("argv", false, Some(call("命令行参数", vec![], 1)), 2),
+                stmt_let(
+                    "r",
+                    false,
+                    Some(call("读文件", vec![str_lit("不存在.txt", 3)], 4)),
+                    5,
+                ),
+                stmt_expr(
+                    call(
+                        "写文件",
+                        vec![str_lit("x.txt", 6), str_lit("hi", 7)],
+                        8,
+                    ),
+                    9,
+                ),
+                stmt_expr(
+                    call(
+                        "调用命令",
+                        vec![str_lit("gcc", 10), macro_call("向量", vec![], 11)],
+                        12,
+                    ),
+                    13,
+                ),
+                stmt_expr(call("整64转字串", vec![int(5, 14)], 15), 16),
+                stmt_expr(call("字串转整64", vec![str_lit("5", 17)], 18), 19),
+                stmt_expr(call("退出", vec![int(0, 20)], 21), 22),
+            ],
+            None,
+            23,
+        ))]);
+        let rs = emit_rust(&prog, &TypeckOutput::default()).unwrap();
+        assert!(rs.contains("fn __xy_args() -> Vec<String>"));
+        assert!(rs.contains("fn __xy_read_file("));
+        assert!(rs.contains("fn __xy_write_file("));
+        assert!(rs.contains("fn __xy_exec("));
+        assert!(rs.contains("fn __xy_exit("));
+        assert!(rs.contains("__xy_args()"));
+        assert!(rs.contains("__xy_read_file(&(\"不存在.txt\"))"));
+        assert!(rs.contains("__xy_write_file(&(\"x.txt\"), &(\"hi\"))"));
+        assert!(rs.contains("__xy_exec(&(\"gcc\"), &(Vec::<String>::new()))"));
+        assert!(rs.contains("__xy_i64_to_string((5) as i64)"));
+        assert!(rs.contains("__xy_string_to_i64(&(\"5\"))"));
+        assert!(rs.contains("__xy_exit((0) as i64)"));
+
+        let prog2 = program(vec![main_item(block(
+            vec![
+                stmt_let(
+                    "s",
+                    true,
+                    Some(call("字串::从", vec![str_lit("abc", 30)], 31)),
+                    32,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 33), "推入字节", vec![int(65, 34)], 35),
+                    36,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {} {} {}", 37),
+                        method(path_expr("s", 38), "字节长", vec![], 39),
+                        method(path_expr("s", 40), "按字节取", vec![int(0, 41)], 42),
+                        method(
+                            path_expr("s", 43),
+                            "切片",
+                            vec![int(0, 44), int(1, 45)],
+                            46,
+                        ),
+                        method(path_expr("s", 47), "等于", vec![str_lit("Abc", 48)], 49),
+                    ],
+                    50,
+                ),
+            ],
+            None,
+            51,
+        ))]);
+        let rs2 = emit_rust(&prog2, &TypeckOutput::default()).unwrap();
+        assert!(rs2.contains("__xy_str_push_byte(&mut s, (65) as i64)"));
+        assert!(rs2.contains("s.len() as i64"));
+        assert!(rs2.contains("__xy_str_byte_at(&(s), (0) as i64)"));
+        assert!(rs2.contains("__xy_str_slice(&(s), (0) as i64, (1) as i64)"));
+        assert!(rs2.contains("__xy_str_eq(&(s), &(\"Abc\"))"));
+    }
+
+    #[test]
+    fn test_rust_string_byte_and_conversion_builtins_e2e() {
+        let prog = program(vec![main_item(block(
+            vec![
+                stmt_let(
+                    "s",
+                    true,
+                    Some(call("字串::从", vec![str_lit("a你", 1)], 2)),
+                    3,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 4),
+                        method(path_expr("s", 5), "字节长", vec![], 6),
+                    ],
+                    7,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {} {}", 8),
+                        method(path_expr("s", 9), "按字节取", vec![int(0, 10)], 11),
+                        method(path_expr("s", 12), "按字节取", vec![int(1, 13)], 14),
+                        method(path_expr("s", 15), "按字节取", vec![int(4, 16)], 17),
+                        method(path_expr("s", 18), "按字节取", vec![int(-1, 19)], 20),
+                    ],
+                    21,
+                ),
+                println_call(
+                    vec![
+                        str_lit("[{}][{}][{}][{}][{}]", 22),
+                        method(path_expr("s", 23), "切片", vec![int(0, 24), int(1, 25)], 26),
+                        method(path_expr("s", 27), "切片", vec![int(0, 28), int(4, 29)], 30),
+                        method(path_expr("s", 31), "切片", vec![int(1, 32), int(2, 33)], 34),
+                        method(path_expr("s", 35), "切片", vec![int(2, 36), int(1, 37)], 38),
+                        method(path_expr("s", 39), "切片", vec![int(0, 40), int(5, 41)], 42),
+                    ],
+                    43,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 44), "推入字节", vec![int(66, 45)], 46),
+                    47,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 48), "推入字节", vec![int(200, 49)], 50),
+                    51,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 52), "推入字节", vec![int(-3, 53)], 54),
+                    55,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {}", 56),
+                        path_expr("s", 57),
+                        method(path_expr("s", 58), "等于", vec![str_lit("a你B", 59)], 60),
+                        method(path_expr("s", 61), "等于", vec![str_lit("a你", 62)], 63),
+                    ],
+                    64,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 65), "追加", vec![str_lit("!", 66)], 67),
+                    68,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {}", 69),
+                        method(path_expr("s", 70), "包含", vec![str_lit("B!", 71)], 72),
+                        method(path_expr("s", 73), "字节长", vec![], 74),
+                    ],
+                    75,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {}", 76),
+                        call("整64转字串", vec![int(-123, 77)], 78),
+                        call("整64转字串", vec![int(0, 79)], 80),
+                        call("整64转字串", vec![int(9223372036854775807i128, 81)], 82),
+                    ],
+                    83,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {} {} {}", 84),
+                        call("字串转整64", vec![str_lit("42", 85)], 86),
+                        call("字串转整64", vec![str_lit("-17", 87)], 88),
+                        call("字串转整64", vec![str_lit("abc", 89)], 90),
+                        call(
+                            "字串转整64",
+                            vec![str_lit("999999999999999999999999", 91)],
+                            92,
+                        ),
+                        call("字串转整64", vec![str_lit("", 93)], 94),
+                    ],
+                    95,
+                ),
+            ],
+            None,
+            96,
+        ))]);
+        assert_eq!(
+            run_ok(&prog),
+            "4\n97 228 -1 -1\n[a][a你][][][]\na你B true false\ntrue 6\n-123 0 9223372036854775807\n42 -17 0 0 0\n"
+        );
+    }
+
+    #[test]
+    fn test_rust_file_and_command_builtins_e2e() {
+        let path = unique_path("txt");
+        let missing = unique_path("missing");
+        let bad_parent = unique_path("baddir");
+        let bad = bad_parent.join("x.txt");
+        let path_s = path.to_string_lossy().to_string();
+        let missing_s = missing.to_string_lossy().to_string();
+        let bad_s = bad.to_string_lossy().to_string();
+        let shell_prog = if cfg!(windows) { "cmd" } else { "sh" };
+        let shell_args: Vec<Expr> = if cfg!(windows) {
+            vec![str_lit("/C", 200), str_lit("exit", 201), str_lit("3", 202)]
+        } else {
+            vec![str_lit("-c", 200), str_lit("exit 3", 201)]
+        };
+        let prog = program(vec![main_item(block(
+            vec![
+                stmt_let(
+                    "w",
+                    false,
+                    Some(call(
+                        "写文件",
+                        vec![str_lit(&path_s, 1), str_lit("你好\n锈语", 2)],
+                        3,
+                    )),
+                    4,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 5),
+                        method(path_expr("w", 6), "是成功", vec![], 7),
+                    ],
+                    8,
+                ),
+                stmt_let(
+                    "r",
+                    false,
+                    Some(call("读文件", vec![str_lit(&path_s, 9)], 10)),
+                    11,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 12),
+                        method(path_expr("r", 13), "解包", vec![], 14),
+                    ],
+                    15,
+                ),
+                stmt_let(
+                    "r2",
+                    false,
+                    Some(call("读文件", vec![str_lit(&missing_s, 16)], 17)),
+                    18,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 19),
+                        method(path_expr("r2", 20), "是失败", vec![], 21),
+                    ],
+                    22,
+                ),
+                stmt_let(
+                    "w2",
+                    false,
+                    Some(call(
+                        "写文件",
+                        vec![str_lit(&bad_s, 23), str_lit("x", 24)],
+                        25,
+                    )),
+                    26,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 27),
+                        method(path_expr("w2", 28), "是失败", vec![], 29),
+                    ],
+                    30,
+                ),
+                stmt_let(
+                    "c1",
+                    false,
+                    Some(call(
+                        "调用命令",
+                        vec![
+                            str_lit("xiuyu_missing_program_xyz_12345", 31),
+                            macro_call("向量", vec![], 32),
+                        ],
+                        33,
+                    )),
+                    34,
+                ),
+                println_call(vec![str_lit("{}", 35), path_expr("c1", 36)], 37),
+                stmt_let(
+                    "c2",
+                    false,
+                    Some(call(
+                        "调用命令",
+                        vec![
+                            str_lit(shell_prog, 38),
+                            macro_call("向量", shell_args, 39),
+                        ],
+                        40,
+                    )),
+                    41,
+                ),
+                println_call(vec![str_lit("{}", 42), path_expr("c2", 43)], 44),
+            ],
+            None,
+            45,
+        ))]);
+        let (stdout, stderr, code) = compile_and_run(&prog);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&bad_parent);
+        assert_eq!(code, 0, "stderr: {}\n{}", stderr, stdout);
+        assert_eq!(stdout, "true\n你好\n锈语\ntrue\ntrue\n-1\n3\n");
+        assert!(!missing.exists());
+        assert!(!bad.exists());
+    }
+
+    #[test]
+    fn test_rust_exit_builtin_preserves_code_without_killing_host() {
+        let prog = program(vec![main_item(block(
+            vec![
+                println_call(vec![str_lit("before", 1)], 2),
+                stmt_expr(call("退出", vec![int(7, 3)], 4), 5),
+                println_call(vec![str_lit("after", 6)], 7),
+            ],
+            None,
+            8,
+        ))]);
+        let (stdout, stderr, code) = compile_and_run(&prog);
+        assert_eq!(code, 7, "stderr: {}", stderr);
+        assert_eq!(stdout, "before\n");
+    }
+
+    #[test]
+    fn test_rust_command_line_args_builtin_e2e() {
+        let prog = program(vec![main_item(block(
+            vec![
+                stmt_let("argv", false, Some(call("命令行参数", vec![], 1)), 2),
+                println_call(
+                    vec![
+                        str_lit("{}", 3),
+                        method(path_expr("argv", 4), "长度", vec![], 5),
+                    ],
+                    6,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}|{}", 7),
+                        index(path_expr("argv", 8), int(1, 9), 10),
+                        index(path_expr("argv", 11), int(2, 12), 13),
+                    ],
+                    14,
+                ),
+            ],
+            None,
+            15,
+        ))]);
+        let rs = emit_rust(&prog, &TypeckOutput::default()).expect("Rust 转译失败");
+        let exe = unique_path("exe");
+        compile_rust_to_binary(&rs, &exe)
+            .unwrap_or_else(|e| panic!("rustc 编译失败: {}\n--- Rust 源码 ---\n{}", e, rs));
+        let out = Command::new(&exe)
+            .args(["甲", "b c"])
+            .output()
+            .expect("运行生成的 Rust 程序失败");
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n甲|b c\n");
     }
 
     #[test]

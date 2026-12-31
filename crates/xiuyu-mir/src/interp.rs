@@ -17,12 +17,20 @@ pub fn interpret(module: &MirModule) -> Result<ExecResult, String> {
 }
 
 pub fn interpret_with_output(module: &MirModule, print_live: bool) -> Result<ExecResult, String> {
-    let mut interp = Interp::new(module, print_live);
+    interpret_with_args(module, print_live, std::env::args().collect())
+}
+
+pub(crate) fn interpret_with_args(
+    module: &MirModule,
+    print_live: bool,
+    args: Vec<String>,
+) -> Result<ExecResult, String> {
+    let mut interp = Interp::new(module, print_live, args);
     match interp.run() {
-        Ok(value) => Ok(ExecResult {
+        Ok((value, exit_code)) => Ok(ExecResult {
             value,
             stdout: std::mem::take(&mut interp.stdout),
-            exit_code: 0,
+            exit_code,
         }),
         Err(msg) => Err(msg),
     }
@@ -33,6 +41,7 @@ enum Signal {
     Return(MirValue),
     Break(MirValue),
     Continue,
+    Exit(i64),
     Error(String),
 }
 
@@ -42,12 +51,23 @@ fn err<T>(msg: impl Into<String>) -> R<T> {
     Err(Signal::Error(msg.into()))
 }
 
+fn expect_nargs(name: &str, got: usize, expected: usize) -> R<()> {
+    if got != expected {
+        return err(format!(
+            "函数 `{}` 期望 {} 个参数，但传入了 {} 个",
+            name, expected, got
+        ));
+    }
+    Ok(())
+}
+
 fn signal_message(sig: Signal) -> String {
     match sig {
         Signal::Error(m) => m,
         Signal::Return(_) => "运行时错误: 在函数外部出现了 `返回`".to_string(),
         Signal::Break(_) => "运行时错误: 在循环外部出现了 `跳出`".to_string(),
         Signal::Continue => "运行时错误: 在循环外部出现了 `继续`".to_string(),
+        Signal::Exit(code) => format!("运行时错误: 程序以退出码 {} 结束", code),
     }
 }
 
@@ -90,10 +110,11 @@ struct Interp<'a> {
     consts: Vec<&'a ConstItem>,
     closures: Vec<ClosureObj>,
     depth: usize,
+    args: Vec<String>,
 }
 
 impl<'a> Interp<'a> {
-    fn new(module: &'a MirModule, print_live: bool) -> Self {
+    fn new(module: &'a MirModule, print_live: bool, args: Vec<String>) -> Self {
         let mut interp = Interp {
             print_live,
             stdout: String::new(),
@@ -106,6 +127,7 @@ impl<'a> Interp<'a> {
             consts: Vec::new(),
             closures: Vec::new(),
             depth: 0,
+            args,
         };
         interp.collect_items(&module.program.items);
         interp
@@ -152,11 +174,14 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn run(&mut self) -> Result<MirValue, String> {
+    fn run(&mut self) -> Result<(MirValue, i32), String> {
         self.frames.push(vec![HashMap::new()]);
         if let Err(sig) = self.init_globals() {
             self.frames.pop();
-            return Err(format!("初始化全局常量失败: {}", signal_message(sig)));
+            return match sig {
+                Signal::Exit(code) => Ok((MirValue::Unit, code as i32)),
+                other => Err(format!("初始化全局常量失败: {}", signal_message(other))),
+            };
         }
         self.frames.pop();
 
@@ -165,7 +190,8 @@ impl<'a> Interp<'a> {
             None => return Err("未找到入口函数 `主`，无法执行程序".to_string()),
         };
         match self.call_fn_item(main, Vec::new()) {
-            Ok(v) => Ok(v),
+            Ok(v) => Ok((v, 0)),
+            Err(Signal::Exit(code)) => Ok((MirValue::Unit, code as i32)),
             Err(sig) => Err(signal_message(sig)),
         }
     }
@@ -917,6 +943,9 @@ impl<'a> Interp<'a> {
                     let args = self.eval_args(args_exprs)?;
                     return self.call_fn_item(f, args);
                 }
+                if let Some(res) = self.eval_global_builtin(&name, args_exprs) {
+                    return res;
+                }
                 match name.as_str() {
                     "有" => {
                         let args = self.eval_args(args_exprs)?;
@@ -1065,6 +1094,117 @@ impl<'a> Interp<'a> {
         let callee_val = self.eval_expr(callee)?;
         let args = self.eval_args(args_exprs)?;
         self.call_value(&callee_val, args)
+    }
+
+    fn eval_global_builtin(&mut self, name: &str, args_exprs: &[Expr]) -> Option<R<MirValue>> {
+        let is_builtin = matches!(
+            name,
+            "命令行参数"
+                | "读文件"
+                | "写文件"
+                | "调用命令"
+                | "退出"
+                | "整64转字串"
+                | "字串转整64"
+        );
+        if !is_builtin {
+            return None;
+        }
+        Some(self.eval_global_builtin_inner(name, args_exprs))
+    }
+
+    fn eval_global_builtin_inner(&mut self, name: &str, args_exprs: &[Expr]) -> R<MirValue> {
+        match name {
+            "命令行参数" => {
+                if !args_exprs.is_empty() {
+                    return err(format!(
+                        "函数 `命令行参数` 不接受参数，但传入了 {} 个",
+                        args_exprs.len()
+                    ));
+                }
+                let items = self.args.iter().cloned().map(MirValue::Str).collect();
+                Ok(MirValue::Array(items))
+            }
+            "读文件" => {
+                let raw = self.eval_args(args_exprs)?;
+                expect_nargs(name, raw.len(), 1)?;
+                let pv = self.resolve_value(&raw[0])?;
+                let path = self.value_to_text(&pv);
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => Ok(ok_result(MirValue::Str(content))),
+                    Err(e) => Ok(err_result(MirValue::Str(format!(
+                        "无法读取文件 `{}`：{}",
+                        path, e
+                    )))),
+                }
+            }
+            "写文件" => {
+                let raw = self.eval_args(args_exprs)?;
+                expect_nargs(name, raw.len(), 2)?;
+                let pv = self.resolve_value(&raw[0])?;
+                let path = self.value_to_text(&pv);
+                let cv = self.resolve_value(&raw[1])?;
+                let content = self.value_to_text(&cv);
+                match std::fs::write(&path, content) {
+                    Ok(()) => Ok(ok_result(MirValue::Unit)),
+                    Err(e) => Ok(err_result(MirValue::Str(format!(
+                        "无法写入文件 `{}`：{}",
+                        path, e
+                    )))),
+                }
+            }
+            "调用命令" => {
+                let raw = self.eval_args(args_exprs)?;
+                expect_nargs(name, raw.len(), 2)?;
+                let pv = self.resolve_value(&raw[0])?;
+                let program = self.value_to_text(&pv);
+                let av = self.resolve_value(&raw[1])?;
+                let items = match av {
+                    MirValue::Array(vs) => vs,
+                    other => {
+                        return err(format!(
+                            "函数 `调用命令` 的第二个参数必须是 `向量<字串>`，实际得到 `{}`（{}）",
+                            other,
+                            value_type_desc(&other)
+                        ))
+                    }
+                };
+                let mut cmd_args = Vec::with_capacity(items.len());
+                for item in &items {
+                    let rv = self.resolve_value(item)?;
+                    cmd_args.push(self.value_to_text(&rv));
+                }
+                let code = match std::process::Command::new(&program)
+                    .args(&cmd_args)
+                    .status()
+                {
+                    Ok(status) => status.code().map(|c| c as i64).unwrap_or(-1),
+                    Err(_) => -1,
+                };
+                Ok(MirValue::Int(code))
+            }
+            "退出" => {
+                let raw = self.eval_args(args_exprs)?;
+                expect_nargs(name, raw.len(), 1)?;
+                let code = self.as_int(&raw[0])?;
+                Err(Signal::Exit(code))
+            }
+            "整64转字串" => {
+                let raw = self.eval_args(args_exprs)?;
+                expect_nargs(name, raw.len(), 1)?;
+                let value = self.as_int(&raw[0])?;
+                Ok(MirValue::Str(value.to_string()))
+            }
+            "字串转整64" => {
+                let raw = self.eval_args(args_exprs)?;
+                expect_nargs(name, raw.len(), 1)?;
+                let tv = self.resolve_value(&raw[0])?;
+                let text = self.value_to_text(&tv);
+                let value = text.trim().parse::<i64>().unwrap_or(0);
+                Ok(MirValue::Int(value))
+            }
+            _ => err(format!("未定义的函数 `{}`", name)),
+        }
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> R<MirValue> {
@@ -2231,6 +2371,84 @@ impl<'a> Interp<'a> {
             MirValue::Str(s) => match method {
                 "长度" => MirValue::Int(s.chars().count() as i64),
                 "字节长度" => MirValue::Int(s.len() as i64),
+                "字节长" => MirValue::Int(s.len() as i64),
+                "按字节取" => {
+                    let idx = match args.first() {
+                        Some(MirValue::Int(i)) => *i,
+                        Some(other) => {
+                            return err(format!(
+                                "方法 `按字节取` 的参数必须是整数，得到 `{}`",
+                                other
+                            ))
+                        }
+                        None => return err("方法 `按字节取` 需要 1 个参数"),
+                    };
+                    let byte = if idx < 0 {
+                        -1
+                    } else {
+                        s.as_bytes()
+                            .get(idx as usize)
+                            .map(|&b| b as i64)
+                            .unwrap_or(-1)
+                    };
+                    MirValue::Int(byte)
+                }
+                "切片" => {
+                    if args.len() < 2 {
+                        return err("方法 `切片` 需要 2 个参数（起, 止）");
+                    }
+                    let start = match &args[0] {
+                        MirValue::Int(i) => *i,
+                        other => {
+                            return err(format!(
+                                "方法 `切片` 的起始参数必须是整数，得到 `{}`",
+                                other
+                            ))
+                        }
+                    };
+                    let end = match &args[1] {
+                        MirValue::Int(i) => *i,
+                        other => {
+                            return err(format!(
+                                "方法 `切片` 的结束参数必须是整数，得到 `{}`",
+                                other
+                            ))
+                        }
+                    };
+                    let sliced = if start < 0 || end < 0 || start > end || end as usize > s.len() {
+                        String::new()
+                    } else {
+                        s.get(start as usize..end as usize)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    MirValue::Str(sliced)
+                }
+                "推入字节" => {
+                    let byte = match args.first() {
+                        Some(MirValue::Int(i)) => *i,
+                        Some(other) => {
+                            return err(format!(
+                                "方法 `推入字节` 的参数必须是整数，得到 `{}`",
+                                other
+                            ))
+                        }
+                        None => return err("方法 `推入字节` 需要 1 个参数"),
+                    };
+                    if (0..=127).contains(&byte) {
+                        s.push(byte as u8 as char);
+                        writeback = true;
+                    }
+                    MirValue::Unit
+                }
+                "等于" => {
+                    let other = match args.first() {
+                        Some(MirValue::Str(x)) => x.clone(),
+                        Some(other) => format!("{}", other),
+                        None => return err("方法 `等于` 需要 1 个参数"),
+                    };
+                    MirValue::Bool(s == &other)
+                }
                 "克隆" => MirValue::Str(s.clone()),
                 "追加" => {
                     let add = match args.first() {
@@ -3287,6 +3505,14 @@ pub(crate) mod test_support {
     pub fn run_items(items: Vec<Item>) -> Result<ExecResult, String> {
         let m = build_module(items);
         interpret(&m)
+    }
+
+    pub fn run_items_with_args(
+        items: Vec<Item>,
+        args: Vec<String>,
+    ) -> Result<ExecResult, String> {
+        let m = build_module(items);
+        super::interpret_with_args(&m, false, args)
     }
 
     pub fn run_ok(items: Vec<Item>) -> ExecResult {
@@ -4896,6 +5122,376 @@ mod tests {
         ))];
         let e = run_items(unknown_method).unwrap_err();
         assert!(e.contains("不存在方法"), "错误信息: {}", e);
+    }
+
+    #[test]
+    fn test_string_byte_methods() {
+        let items = vec![main_item(block(
+            vec![
+                stmt_let(
+                    "s",
+                    true,
+                    Some(call("字串::从", vec![str_lit("a你", 1)], 2)),
+                    3,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 4),
+                        method(path_expr("s", 5), "字节长", vec![], 6),
+                    ],
+                    7,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {} {}", 8),
+                        method(path_expr("s", 9), "按字节取", vec![int(0, 10)], 11),
+                        method(path_expr("s", 12), "按字节取", vec![int(1, 13)], 14),
+                        method(path_expr("s", 15), "按字节取", vec![int(4, 16)], 17),
+                        method(path_expr("s", 18), "按字节取", vec![int(-1, 19)], 20),
+                    ],
+                    21,
+                ),
+                println_call(
+                    vec![
+                        str_lit("[{}][{}][{}][{}][{}]", 22),
+                        method(path_expr("s", 23), "切片", vec![int(0, 24), int(1, 25)], 26),
+                        method(path_expr("s", 27), "切片", vec![int(0, 28), int(4, 29)], 30),
+                        method(path_expr("s", 31), "切片", vec![int(1, 32), int(2, 33)], 34),
+                        method(path_expr("s", 35), "切片", vec![int(2, 36), int(1, 37)], 38),
+                        method(path_expr("s", 39), "切片", vec![int(0, 40), int(5, 41)], 42),
+                    ],
+                    43,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 44), "推入字节", vec![int(66, 45)], 46),
+                    47,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 48), "推入字节", vec![int(200, 49)], 50),
+                    51,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 52), "推入字节", vec![int(-3, 53)], 54),
+                    55,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {}", 56),
+                        path_expr("s", 57),
+                        method(path_expr("s", 58), "等于", vec![str_lit("a你B", 59)], 60),
+                        method(path_expr("s", 61), "等于", vec![str_lit("a你", 62)], 63),
+                    ],
+                    64,
+                ),
+                stmt_expr(
+                    method(path_expr("s", 65), "追加", vec![str_lit("!", 66)], 67),
+                    68,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {}", 69),
+                        method(path_expr("s", 70), "包含", vec![str_lit("B!", 71)], 72),
+                        method(path_expr("s", 73), "字节长", vec![], 74),
+                    ],
+                    75,
+                ),
+            ],
+            None,
+            76,
+        ))];
+        let r = run_ok(items);
+        assert_eq!(
+            r.stdout,
+            "4\n97 228 -1 -1\n[a][a你][][][]\na你B 真 假\n真 6\n"
+        );
+    }
+
+    #[test]
+    fn test_global_conversions_and_exit() {
+        let items = vec![main_item(block(
+            vec![
+                println_call(
+                    vec![
+                        str_lit("{} {} {}", 1),
+                        call("整64转字串", vec![int(-123, 2)], 3),
+                        call("整64转字串", vec![int(0, 4)], 5),
+                        call("整64转字串", vec![int(9223372036854775807i128, 6)], 7),
+                    ],
+                    8,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{} {} {} {} {}", 9),
+                        call("字串转整64", vec![str_lit("42", 10)], 11),
+                        call("字串转整64", vec![str_lit("-17", 12)], 13),
+                        call("字串转整64", vec![str_lit("abc", 14)], 15),
+                        call(
+                            "字串转整64",
+                            vec![str_lit("999999999999999999999999", 16)],
+                            17,
+                        ),
+                        call("字串转整64", vec![str_lit("", 18)], 19),
+                    ],
+                    20,
+                ),
+                println_call(vec![str_lit("before", 21)], 22),
+                stmt_expr(call("退出", vec![int(7, 23)], 24), 25),
+                println_call(vec![str_lit("after", 26)], 27),
+            ],
+            None,
+            28,
+        ))];
+        let r = run_ok(items);
+        assert_eq!(r.exit_code, 7);
+        assert_eq!(
+            r.stdout,
+            "-123 0 9223372036854775807\n42 -17 0 0 0\nbefore\n"
+        );
+    }
+
+    #[test]
+    fn test_exit_propagates_through_function_and_loop() {
+        let stopper = fn_item(
+            "停",
+            vec![param_typed("码", false, "整64", 1)],
+            Some("空"),
+            block(
+                vec![
+                    stmt_expr(call("退出", vec![path_expr("码", 2)], 3), 4),
+                    println_call(vec![str_lit("不可达", 5)], 6),
+                ],
+                None,
+                7,
+            ),
+            8,
+        );
+        let items = vec![
+            stopper,
+            main_item(block(
+                vec![
+                    stmt_let("i", true, Some(int(0, 10)), 11),
+                    stmt_expr(
+                        while_expr(
+                            binary(BinOp::Lt, path_expr("i", 12), int(5, 13), 14),
+                            block(
+                                vec![
+                                    stmt_expr(call("停", vec![int(42, 15)], 16), 17),
+                                    stmt_expr(
+                                        assign(
+                                            Some(BinOp::Add),
+                                            path_expr("i", 18),
+                                            int(1, 19),
+                                            20,
+                                        ),
+                                        21,
+                                    ),
+                                ],
+                                None,
+                                22,
+                            ),
+                            23,
+                        ),
+                        24,
+                    ),
+                    println_call(vec![str_lit("循环结束", 25)], 26),
+                ],
+                None,
+                27,
+            )),
+        ];
+        let r = run_ok(items);
+        assert_eq!(r.exit_code, 42);
+        assert_eq!(r.stdout, "");
+    }
+
+    #[test]
+    fn test_command_line_args_builtin() {
+        let items = vec![main_item(block(
+            vec![
+                stmt_let(
+                    "argv",
+                    false,
+                    Some(call("命令行参数", vec![], 1)),
+                    2,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 3),
+                        method(path_expr("argv", 4), "长度", vec![], 5),
+                    ],
+                    6,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}|{}", 7),
+                        index(path_expr("argv", 8), int(0, 9), 10),
+                        index(path_expr("argv", 11), int(2, 12), 13),
+                    ],
+                    14,
+                ),
+            ],
+            None,
+            15,
+        ))];
+        let r = run_items_with_args(
+            items,
+            vec![
+                "程序名".to_string(),
+                "甲".to_string(),
+                "b c".to_string(),
+            ],
+        )
+        .expect("运行失败");
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.stdout, "3\n程序名|b c\n");
+    }
+
+    #[test]
+    fn test_file_io_builtins() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let base = format!("{}_{}", std::process::id(), id);
+        let path = std::env::temp_dir().join(format!("xiuyu_mir_io_{}.txt", base));
+        let missing = std::env::temp_dir().join(format!("xiuyu_mir_missing_{}.txt", base));
+        let bad_parent = std::env::temp_dir().join(format!("xiuyu_mir_bad_dir_{}", base));
+        let bad = bad_parent.join("x.txt");
+        let path_s = path.to_string_lossy().to_string();
+        let missing_s = missing.to_string_lossy().to_string();
+        let bad_s = bad.to_string_lossy().to_string();
+
+        let items = vec![main_item(block(
+            vec![
+                stmt_let(
+                    "w",
+                    false,
+                    Some(call(
+                        "写文件",
+                        vec![str_lit(&path_s, 1), str_lit("你好\n锈语", 2)],
+                        3,
+                    )),
+                    4,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 5),
+                        method(path_expr("w", 6), "是成功", vec![], 7),
+                    ],
+                    8,
+                ),
+                stmt_let(
+                    "r",
+                    false,
+                    Some(call("读文件", vec![str_lit(&path_s, 9)], 10)),
+                    11,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 12),
+                        method(path_expr("r", 13), "是成功", vec![], 14),
+                    ],
+                    15,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 16),
+                        method(path_expr("r", 17), "解包", vec![], 18),
+                    ],
+                    19,
+                ),
+                stmt_let(
+                    "r2",
+                    false,
+                    Some(call("读文件", vec![str_lit(&missing_s, 20)], 21)),
+                    22,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 23),
+                        method(path_expr("r2", 24), "是失败", vec![], 25),
+                    ],
+                    26,
+                ),
+                stmt_let(
+                    "w2",
+                    false,
+                    Some(call(
+                        "写文件",
+                        vec![str_lit(&bad_s, 27), str_lit("x", 28)],
+                        29,
+                    )),
+                    30,
+                ),
+                println_call(
+                    vec![
+                        str_lit("{}", 31),
+                        method(path_expr("w2", 32), "是失败", vec![], 33),
+                    ],
+                    34,
+                ),
+            ],
+            None,
+            35,
+        ))];
+        let result = run_items(items);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&bad_parent);
+        let r = result.expect("文件读写程序运行失败");
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.stdout, "真\n真\n你好\n锈语\n真\n真\n");
+        assert!(!missing.exists());
+        assert!(!bad.exists());
+    }
+
+    #[test]
+    fn test_call_command_builtin() {
+        let child_args = if cfg!(windows) {
+            array(
+                vec![
+                    str_lit("/C", 10),
+                    str_lit("exit", 11),
+                    str_lit("3", 12),
+                ],
+                13,
+            )
+        } else {
+            array(vec![str_lit("-c", 10), str_lit("exit 3", 11)], 12)
+        };
+        let shell_prog = if cfg!(windows) { "cmd" } else { "sh" };
+        let items = vec![main_item(block(
+            vec![
+                stmt_let(
+                    "r1",
+                    false,
+                    Some(call(
+                        "调用命令",
+                        vec![
+                            str_lit("xiuyu_missing_program_xyz_12345", 1),
+                            array(vec![], 2),
+                        ],
+                        3,
+                    )),
+                    4,
+                ),
+                println_call(vec![str_lit("{}", 5), path_expr("r1", 6)], 7),
+                stmt_let(
+                    "r2",
+                    false,
+                    Some(call(
+                        "调用命令",
+                        vec![str_lit(shell_prog, 8), child_args],
+                        9,
+                    )),
+                    14,
+                ),
+                println_call(vec![str_lit("{}", 15), path_expr("r2", 16)], 17),
+            ],
+            None,
+            18,
+        ))];
+        let r = run_ok(items);
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.stdout, "-1\n3\n");
     }
 
     #[test]

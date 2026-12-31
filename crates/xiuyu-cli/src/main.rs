@@ -9,8 +9,8 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use pipeline::{
-    build_native, check_source, color_enabled, diagnostic_counts, has_errors, load_source, paint,
-    parse_backend, render_diagnostics_text, run_program,
+    build_native, check_file, check_source, color_enabled, diagnostic_counts, has_errors, load_source,
+    paint, parse_backend, render_diagnostics_text, run_program,
 };
 use xiuyu_ast::{Item, ItemKind, Program, Visibility};
 use xiuyu_codegen::BackendKind;
@@ -280,8 +280,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let color = color_enabled(no_color);
 
     let mut sm = SourceMap::new();
-    let fid = sm.add_file(path.display().to_string(), source.clone());
-    let checked = check_source(fid, &source);
+    let checked = check_file(&path, &source, &mut sm)?;
     if has_errors(&checked.diagnostics) {
         print_err!("{}", render_diagnostics_text(&checked.diagnostics, &sm, color));
         return Ok(1);
@@ -361,8 +360,7 @@ fn cmd_build(args: &[String]) -> Result<i32, String> {
     let color = color_enabled(no_color);
 
     let mut sm = SourceMap::new();
-    let fid = sm.add_file(path.display().to_string(), source.clone());
-    let checked = check_source(fid, &source);
+    let checked = check_file(&path, &source, &mut sm)?;
     if has_errors(&checked.diagnostics) {
         print_err!("{}", render_diagnostics_text(&checked.diagnostics, &sm, color));
         return Ok(1);
@@ -625,8 +623,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let color = color_enabled(no_color);
 
     let mut sm = SourceMap::new();
-    let fid = sm.add_file(path.display().to_string(), source.clone());
-    let checked = check_source(fid, &source);
+    let checked = check_file(&path, &source, &mut sm)?;
     if has_errors(&checked.diagnostics) {
         print_err!("{}", render_diagnostics_text(&checked.diagnostics, &sm, color));
         return Ok(1);
@@ -754,8 +751,7 @@ fn cmd_transpile(args: &[String]) -> Result<i32, String> {
         }
         "rust" | "c" => {
             let mut sm = SourceMap::new();
-            let fid = sm.add_file(path.display().to_string(), source.clone());
-            let checked = check_source(fid, &source);
+            let checked = check_file(&path, &source, &mut sm)?;
             if has_errors(&checked.diagnostics) {
                 print_err!("{}", render_diagnostics_text(&checked.diagnostics, &sm, color));
                 return Ok(1);

@@ -823,3 +823,183 @@ fn test_return_ref_to_param_field_allowed() {
     let ds = run(&p);
     assert!(ds.is_empty(), "返回引用参数的字段引用应合法: {:?}", ds);
 }
+
+#[test]
+fn test_string_equality_does_not_move() {
+    let p = program(vec![main_item(vec![
+        stmt_let(
+            "s",
+            false,
+            Some(call("字串::从", vec![str_lit("甲", 1)], 2)),
+            3,
+        ),
+        stmt_let(
+            "t",
+            false,
+            Some(call("字串::从", vec![str_lit("乙", 4)], 5)),
+            6,
+        ),
+        stmt_let(
+            "等",
+            false,
+            Some(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(pexpr("s", 10)),
+                    right: Box::new(pexpr("t", 11)),
+                },
+                span: sp(10, 12),
+            }),
+            13,
+        ),
+        stmt_let(
+            "不等",
+            false,
+            Some(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ne,
+                    left: Box::new(pexpr("s", 14)),
+                    right: Box::new(pexpr("t", 15)),
+                },
+                span: sp(14, 16),
+            }),
+            17,
+        ),
+        // 方法形式 `等于` 同样不应消耗参数
+        stmt_let(
+            "方法等",
+            false,
+            Some(method_call(
+                pexpr("s", 20),
+                "等于",
+                vec![pexpr("t", 21)],
+                22,
+            )),
+            23,
+        ),
+        // 之后继续使用 s 与 t：若比较消耗了它们，这里会报 锈0382
+        stmt_expr(
+            macro_call(
+                "打印行",
+                vec![str_lit("{} {}", 30), pexpr("s", 31), pexpr("t", 32)],
+                33,
+            ),
+            34,
+        ),
+    ])]);
+    let ds = run(&p);
+    assert!(ds.is_empty(), "字符串比较不应消耗变量: {:?}", ds);
+}
+
+#[test]
+fn test_string_byte_methods_borrow_rules() {
+    let ok_prog = program(vec![main_item(vec![
+        stmt_let(
+            "s",
+            true,
+            Some(call("字串::从", vec![str_lit("a", 1)], 2)),
+            3,
+        ),
+        stmt_expr(
+            method_call(pexpr("s", 10), "推入字节", vec![int(65, 11)], 12),
+            13,
+        ),
+        stmt_expr(method_call(pexpr("s", 14), "字节长", vec![], 15), 16),
+        stmt_expr(
+            method_call(pexpr("s", 17), "按字节取", vec![int(0, 18)], 19),
+            20,
+        ),
+        stmt_expr(
+            method_call(
+                pexpr("s", 21),
+                "切片",
+                vec![int(0, 22), int(1, 23)],
+                24,
+            ),
+            25,
+        ),
+        stmt_expr(
+            method_call(pexpr("s", 26), "等于", vec![str_lit("a", 27)], 28),
+            29,
+        ),
+    ])]);
+    let ds = run(&ok_prog);
+    assert!(ds.is_empty(), "可变字符串字节方法应合法: {:?}", ds);
+
+    let bad_prog = program(vec![main_item(vec![
+        stmt_let(
+            "s",
+            false,
+            Some(call("字串::从", vec![str_lit("a", 1)], 2)),
+            3,
+        ),
+        stmt_expr(
+            method_call(pexpr("s", 10), "推入字节", vec![int(65, 11)], 12),
+            13,
+        ),
+    ])]);
+    let ds = run(&bad_prog);
+    let d = find(&ds, "锈0384");
+    assert!(d.message.contains("`s`"));
+}
+
+#[test]
+fn test_mutating_string_method_while_borrowed_0502() {
+    let p = program(vec![main_item(vec![
+        stmt_let(
+            "s",
+            true,
+            Some(call("字串::从", vec![str_lit("a", 1)], 2)),
+            3,
+        ),
+        stmt_let("r", false, Some(ref_expr(false, pexpr("s", 10), 11)), 12),
+        stmt_expr(
+            method_call(pexpr("s", 20), "推入字节", vec![int(65, 21)], 22),
+            23,
+        ),
+        stmt_expr(
+            macro_call("打印行", vec![str_lit("{}", 30), pexpr("r", 31)], 32),
+            33,
+        ),
+    ])]);
+    let ds = run(&p);
+    let d = find(&ds, "锈0502");
+    assert!(d.message.contains("可变借用"));
+}
+
+#[test]
+fn test_string_ref_autoderef_methods_ok() {
+    let p = program(vec![main_item(vec![
+        stmt_let(
+            "s",
+            true,
+            Some(call("字串::从", vec![str_lit("a", 1)], 2)),
+            3,
+        ),
+        stmt_let("r", false, Some(ref_expr(false, pexpr("s", 10), 11)), 12),
+        stmt_expr(method_call(pexpr("r", 20), "字节长", vec![], 21), 22),
+        stmt_expr(
+            method_call(pexpr("r", 23), "按字节取", vec![int(0, 24)], 25),
+            26,
+        ),
+        stmt_expr(
+            method_call(
+                pexpr("r", 27),
+                "切片",
+                vec![int(0, 28), int(1, 29)],
+                30,
+            ),
+            31,
+        ),
+        stmt_expr(
+            method_call(pexpr("r", 32), "等于", vec![pexpr("s", 33)], 34),
+            35,
+        ),
+        stmt_expr(
+            macro_call("打印行", vec![str_lit("{}", 40), pexpr("r", 41)], 42),
+            43,
+        ),
+    ])]);
+    let ds = run(&p);
+    assert!(ds.is_empty(), "&字串 引用接收者应可调用只读字节方法: {:?}", ds);
+}

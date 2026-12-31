@@ -1913,3 +1913,311 @@ fn return_type_checking_and_divergence() {
 }
 
 // __MORE_TESTS__
+
+#[test]
+fn bootstrap_global_builtins_have_expected_types() {
+    let mut b = B::new();
+
+    let args_call = b.e_call_path("命令行参数", vec![]);
+    let l_args = b.stmt_let("参数", false, None, Some(args_call));
+
+    let path_lit = b.e_str("输入.txt");
+    let read_call = b.e_call_path("读文件", vec![path_lit]);
+    let l_read = b.stmt_let("读到", false, None, Some(read_call));
+
+    let w_path = b.e_str("输出.txt");
+    let w_content = b.e_str("内容");
+    let write_call = b.e_call_path("写文件", vec![w_path, w_content]);
+    let l_write = b.stmt_let("写入", false, None, Some(write_call));
+
+    let prog = b.e_str("gcc");
+    let varg = b.e_str("a.c");
+    let vec_args = b.e_macro("向量", vec![varg]);
+    let run_call = b.e_call_path("调用命令", vec![prog, vec_args]);
+    let l_run = b.stmt_let("状态", false, None, Some(run_call));
+
+    let code = b.e_int(0);
+    let exit_call = b.e_call_path("退出", vec![code]);
+    let st_exit = b.stmt_expr(exit_call);
+
+    let num = b.e_int(42);
+    let to_str_call = b.e_call_path("整64转字串", vec![num]);
+    let to_str_span = to_str_call.span;
+    let l_to_str = b.stmt_let("文本", false, None, Some(to_str_call));
+
+    let text = b.e_str("42");
+    let to_int_call = b.e_call_path("字串转整64", vec![text]);
+    let to_int_span = to_int_call.span;
+    let l_to_int = b.stmt_let("数值", false, None, Some(to_int_call));
+
+    let main_item = b.main_item(
+        vec![
+            l_args, l_read, l_write, l_run, st_exit, l_to_str, l_to_int,
+        ],
+        None,
+    );
+    let out = check(vec![main_item]);
+    assert_ok(&out);
+    assert_eq!(
+        var_ty(&out, "主", "参数"),
+        Type::Vec(Box::new(Type::String))
+    );
+    assert_eq!(
+        var_ty(&out, "主", "读到"),
+        Type::Result(Box::new(Type::String), Box::new(Type::String))
+    );
+    assert_eq!(
+        var_ty(&out, "主", "写入"),
+        Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+    );
+    assert_eq!(var_ty(&out, "主", "状态"), Type::Int(IntWidth::I64));
+    assert_eq!(var_ty(&out, "主", "文本"), Type::String);
+    assert_eq!(expr_ty_at(&out, to_str_span), Type::String);
+    assert_eq!(var_ty(&out, "主", "数值"), Type::Int(IntWidth::I64));
+    assert_eq!(expr_ty_at(&out, to_int_span), Type::Int(IntWidth::I64));
+}
+
+#[test]
+fn string_byte_methods_and_equality_have_expected_types() {
+    let mut b = B::new();
+    let s = b.e_str("甲乙");
+    let from = b.e_call_qual("字串", "从", vec![s]);
+    let l_s = b.stmt_let("串", true, None, Some(from));
+
+    let recv1 = b.e_path("串");
+    let call_len = b.e_method(recv1, "字节长", vec![]);
+    let l_len = b.stmt_let("字节数", false, None, Some(call_len));
+
+    let recv2 = b.e_path("串");
+    let zero = b.e_int(0);
+    let call_at = b.e_method(recv2, "按字节取", vec![zero]);
+    let l_at = b.stmt_let("首字节", false, None, Some(call_at));
+
+    let recv3 = b.e_path("串");
+    let start = b.e_int(0);
+    let end = b.e_int(3);
+    let call_slice = b.e_method(recv3, "切片", vec![start, end]);
+    let l_slice = b.stmt_let("片段", false, None, Some(call_slice));
+
+    let recv4 = b.e_path("串");
+    let byte = b.e_int(65);
+    let call_push = b.e_method(recv4, "推入字节", vec![byte]);
+    let st_push = b.stmt_expr(call_push);
+
+    let recv5 = b.e_path("串");
+    let other = b.e_str("甲");
+    let call_eq = b.e_method(recv5, "等于", vec![other]);
+    let l_eq = b.stmt_let("是否相等", false, None, Some(call_eq));
+
+    let lit = b.e_str("abc");
+    let call_lit_len = b.e_method(lit, "字节长", vec![]);
+    let l_lit_len = b.stmt_let("字面量字节数", false, None, Some(call_lit_len));
+
+    // 原有方法继续可用
+    let recv6 = b.e_path("串");
+    let tail_arg = b.e_str("!");
+    let call_append = b.e_method(recv6, "追加", vec![tail_arg]);
+    let st_append = b.stmt_expr(call_append);
+
+    let main_item = b.main_item(
+        vec![
+            l_s, l_len, l_at, l_slice, st_push, l_eq, l_lit_len, st_append,
+        ],
+        None,
+    );
+    let out = check(vec![main_item]);
+    assert_ok(&out);
+    assert_eq!(var_ty(&out, "主", "字节数"), Type::Int(IntWidth::I64));
+    assert_eq!(var_ty(&out, "主", "首字节"), Type::Int(IntWidth::I64));
+    assert_eq!(var_ty(&out, "主", "片段"), Type::String);
+    assert_eq!(var_ty(&out, "主", "是否相等"), Type::Bool);
+    assert_eq!(
+        var_ty(&out, "主", "字面量字节数"),
+        Type::Int(IntWidth::I64)
+    );
+}
+
+#[test]
+fn string_ref_autoderef_and_equality_types() {
+    let mut b = B::new();
+
+    // fn 比较(s: &字串, t: &字串) -> 布尔
+    let s_ty = b.ty("字串");
+    let s_ref = b.ty_ref(s_ty, false);
+    let s_param = b.typed_param("s", s_ref);
+    let t_ty = b.ty("字串");
+    let t_ref = b.ty_ref(t_ty, false);
+    let t_param = b.typed_param("t", t_ref);
+
+    let s1 = b.e_path("s");
+    let byte_len = b.e_method(s1, "字节长", vec![]);
+    let l_byte_len = b.stmt_let("字节数", false, None, Some(byte_len));
+    let s2 = b.e_path("s");
+    let at_zero = b.e_int(0);
+    let byte_at = b.e_method(s2, "按字节取", vec![at_zero]);
+    let l_byte_at = b.stmt_let("字节值", false, None, Some(byte_at));
+    let s3 = b.e_path("s");
+    let sl_start = b.e_int(0);
+    let sl_end = b.e_int(1);
+    let slice = b.e_method(s3, "切片", vec![sl_start, sl_end]);
+    let l_slice = b.stmt_let("切片结果", false, None, Some(slice));
+    // &字串 自动解引用作为 `等于` 的字串参数
+    let s4 = b.e_path("s");
+    let t1 = b.e_path("t");
+    let eq_method = b.e_method(s4, "等于", vec![t1]);
+    let l_eq_method = b.stmt_let("方法相等", false, None, Some(eq_method));
+
+    let s5 = b.e_path("s");
+    let t2 = b.e_path("t");
+    let eq_bin = b.e_bin(BinOp::Eq, s5, t2);
+    let ne_bin = {
+        let s6 = b.e_path("s");
+        let t3 = b.e_path("t");
+        b.e_bin(BinOp::Ne, s6, t3)
+    };
+    let l_ne_method = b.stmt_let("不相等", false, None, Some(ne_bin));
+    let body = b.block(
+        vec![l_byte_len, l_byte_at, l_slice, l_eq_method, l_ne_method],
+        Some(eq_bin),
+    );
+    let bool_ty = b.ty("布尔");
+    let cmp_fn = b.make_fn("比较", vec![s_param, t_param], Some(bool_ty), Some(body));
+    let cmp_item = b.wrap_fn(cmp_fn);
+
+    // fn 修改(s: &可变 字串) { s.推入字节(65); }
+    let ms_ty = b.ty("字串");
+    let ms_ref = b.ty_ref(ms_ty, true);
+    let ms_param = b.typed_param("s", ms_ref);
+    let ms1 = b.e_path("s");
+    let byte = b.e_int(65);
+    let push = b.e_method(ms1, "推入字节", vec![byte]);
+    let st_push = b.stmt_expr(push);
+    let ms2 = b.e_path("s");
+    let imm = b.e_method(ms2, "字节长", vec![]);
+    let st_imm = b.stmt_expr(imm);
+    let mut_body = b.block(vec![st_push, st_imm], None);
+    let mut_fn = b.make_fn("修改", vec![ms_param], None, Some(mut_body));
+    let mut_item = b.wrap_fn(mut_fn);
+
+    // 主函数：&字串 自动解引用、== 与 !=、本地引用
+    let x_lit = b.e_str("甲");
+    let from_x = b.e_call_qual("字串", "从", vec![x_lit]);
+    let l_x = b.stmt_let("x", false, None, Some(from_x));
+    let y_lit = b.e_str("乙");
+    let from_y = b.e_call_qual("字串", "从", vec![y_lit]);
+    let l_y = b.stmt_let("y", false, None, Some(from_y));
+
+    let x1 = b.e_path("x");
+    let y1 = b.e_path("y");
+    let eq = b.e_bin(BinOp::Eq, x1, y1);
+    let l_eq = b.stmt_let("等", false, None, Some(eq));
+    let x2 = b.e_path("x");
+    let y2 = b.e_path("y");
+    let ne = b.e_bin(BinOp::Ne, x2, y2);
+    let l_ne = b.stmt_let("不等", false, None, Some(ne));
+
+    let x_ref_inner = b.e_path("x");
+    let x_ref = b.e_ref(x_ref_inner, false);
+    let l_r = b.stmt_let("引用", false, None, Some(x_ref));
+    let r1 = b.e_path("引用");
+    let r_len = b.e_method(r1, "字节长", vec![]);
+    let l_r_len = b.stmt_let("引用字节", false, None, Some(r_len));
+    let r2 = b.e_path("引用");
+    let y3 = b.e_path("y");
+    let r_eq = b.e_method(r2, "等于", vec![y3]);
+    let l_r_eq = b.stmt_let("引用相等", false, None, Some(r_eq));
+
+    let x3 = b.e_path("x");
+    let y_ref_inner = b.e_path("y");
+    let y_ref = b.e_ref(y_ref_inner, false);
+    let eq_deref_arg = b.e_method(x3, "等于", vec![y_ref]);
+    let l_eq_deref = b.stmt_let("解引用相等", false, None, Some(eq_deref_arg));
+
+    let path_borrow_inner = b.e_path("x");
+    let path_borrow = b.e_ref(path_borrow_inner, false);
+    let read_call = b.e_call_path("读文件", vec![path_borrow]);
+    let l_read = b.stmt_let("读出", false, None, Some(read_call));
+
+    let main_item = b.main_item(
+        vec![
+            l_x, l_y, l_eq, l_ne, l_r, l_r_len, l_r_eq, l_eq_deref, l_read,
+        ],
+        None,
+    );
+    let out = check(vec![cmp_item, mut_item, main_item]);
+    assert_ok(&out);
+    assert_eq!(var_ty(&out, "比较", "字节数"), Type::Int(IntWidth::I64));
+    assert_eq!(var_ty(&out, "比较", "字节值"), Type::Int(IntWidth::I64));
+    assert_eq!(var_ty(&out, "比较", "切片结果"), Type::String);
+    assert_eq!(var_ty(&out, "比较", "方法相等"), Type::Bool);
+    assert_eq!(var_ty(&out, "比较", "不相等"), Type::Bool);
+    assert_eq!(var_ty(&out, "主", "等"), Type::Bool);
+    assert_eq!(var_ty(&out, "主", "不等"), Type::Bool);
+    assert_eq!(var_ty(&out, "主", "引用字节"), Type::Int(IntWidth::I64));
+    assert_eq!(var_ty(&out, "主", "引用相等"), Type::Bool);
+    assert_eq!(var_ty(&out, "主", "解引用相等"), Type::Bool);
+    assert_eq!(
+        var_ty(&out, "主", "读出"),
+        Type::Result(Box::new(Type::String), Box::new(Type::String))
+    );
+}
+
+#[test]
+fn bootstrap_builtin_argument_mismatches_report_0308_and_0061() {
+    let mut b = B::new();
+    let s_lit = b.e_str("x");
+    let from = b.e_call_qual("字串", "从", vec![s_lit]);
+    let l_s = b.stmt_let("串", true, None, Some(from));
+
+    let r1 = b.e_path("串");
+    let c1 = b.e_method(r1, "按字节取", vec![]);
+    let st1 = b.stmt_expr(c1);
+
+    let r2 = b.e_path("串");
+    let bad_byte = b.e_str("x");
+    let c2 = b.e_method(r2, "推入字节", vec![bad_byte]);
+    let st2 = b.stmt_expr(c2);
+
+    let r3 = b.e_path("串");
+    let zero = b.e_int(0);
+    let bad_end = b.e_str("x");
+    let c3 = b.e_method(r3, "切片", vec![zero, bad_end]);
+    let st3 = b.stmt_expr(c3);
+
+    let r4 = b.e_path("串");
+    let one = b.e_int(1);
+    let c4 = b.e_method(r4, "等于", vec![one]);
+    let st4 = b.stmt_expr(c4);
+
+    let bad_path = b.e_int(1);
+    let c5 = b.e_call_path("读文件", vec![bad_path]);
+    let st5 = b.stmt_expr(c5);
+
+    let prog = b.e_str("gcc");
+    let bad_args = b.e_str("args");
+    let c6 = b.e_call_path("调用命令", vec![prog, bad_args]);
+    let st6 = b.stmt_expr(c6);
+
+    let bad_num = b.e_str("x");
+    let c7 = b.e_call_path("整64转字串", vec![bad_num]);
+    let st7 = b.stmt_expr(c7);
+
+    let bad_text = b.e_int(1);
+    let c8 = b.e_call_path("字串转整64", vec![bad_text]);
+    let st8 = b.stmt_expr(c8);
+
+    let c9 = b.e_call_path("退出", vec![]);
+    let st9 = b.stmt_expr(c9);
+
+    let main_item = b.main_item(
+        vec![l_s, st1, st2, st3, st4, st5, st6, st7, st8, st9],
+        None,
+    );
+    let out = check(vec![main_item]);
+    assert_eq!(diag_count(&out, "锈0061"), 2, "{}", render_diags(&out));
+    assert_eq!(diag_count(&out, "锈0308"), 7, "{}", render_diags(&out));
+    let all_diags = render_diags(&out);
+    assert!(all_diags.contains("读文件"), "{all_diags}");
+    assert!(all_diags.contains("调用命令"), "{all_diags}");
+    assert!(has_diag(&out, "锈0061", "退出"), "{all_diags}");
+}

@@ -236,6 +236,7 @@ fn mutating_builtin(name: &str) -> bool {
             | "反转"
             | "追加字符"
             | "扩展"
+            | "推入字节"
     )
 }
 
@@ -259,6 +260,10 @@ fn immutable_builtin(name: &str) -> bool {
             | "首"
             | "尾"
             | "连接"
+            | "字节长"
+            | "按字节取"
+            | "切片"
+            | "等于"
     )
 }
 
@@ -1319,6 +1324,9 @@ impl<'a> Ctx<'a> {
                 if let Some(sig) = self.fn_sigs.get(name) {
                     return sig.ret.clone();
                 }
+                if let Some(sig) = self.typed.hir.functions.get(name) {
+                    return sig.ret.clone();
+                }
                 match name {
                     "有" => {
                         if let Some(a) = args.first() {
@@ -1458,10 +1466,10 @@ impl<'a> Ctx<'a> {
         }
         match peel_ref_ty(recv_ty) {
             Type::String | Type::Str => match method {
-                "长度" => ty_i64(),
-                "克隆" | "转大写" | "转小写" => Type::String,
-                "包含" | "为空" => Type::Bool,
-                "追加" => Type::Unit,
+                "长度" | "字节长" | "按字节取" => ty_i64(),
+                "克隆" | "转大写" | "转小写" | "切片" => Type::String,
+                "包含" | "为空" | "等于" => Type::Bool,
+                "追加" | "推入字节" => Type::Unit,
                 _ => Type::Unknown,
             },
             Type::Vec(elem) => match method {
@@ -1805,10 +1813,15 @@ impl<'a> Ctx<'a> {
                         }
                     }
                 }
+                // `等于` 是纯比较方法，不消耗参数（与 `==` / `!=` 一致）。
+                let is_pure_eq = mname == "等于"
+                    && matches!(peel_ref_ty(&recv.ty), Type::String | Type::Str);
                 let mut arg_checks = Vec::with_capacity(args.len());
                 for arg in args {
                     let c = self.check_expr(arg);
-                    self.consume_checked(&c, arg);
+                    if !is_pure_eq {
+                        self.consume_checked(&c, arg);
+                    }
                     arg_checks.push(c);
                 }
                 let ty = self.infer_method_ret(&recv.ty, mname, expr);

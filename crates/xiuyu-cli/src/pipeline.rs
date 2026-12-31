@@ -113,6 +113,59 @@ pub fn parse_backend(raw: &str) -> Option<BackendKind> {
 /// 3. 仅当类型检查无误时执行所有权/借用检查。
 pub fn check_source(file: FileId, source: &str) -> CheckedProgram {
     let (program, parse_diags) = xiuyu_parser::parse_source(file, source);
+    check_parsed(program, parse_diags)
+}
+
+/// 将文件模块展开到同一作用域，各文件保留独立的跨度和诊断位置。
+pub fn check_file(path: &Path, source: &str, sm: &mut SourceMap) -> Result<CheckedProgram, String> {
+    fn expand(
+        path: &Path,
+        source: &str,
+        sm: &mut SourceMap,
+        stack: &mut Vec<PathBuf>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<Program, String> {
+        let file = sm.add_file(path.display().to_string(), source);
+        let (mut program, errors) = xiuyu_parser::parse_source(file, source);
+        let failed = has_errors(&errors);
+        diagnostics.extend(errors);
+        if failed {
+            return Ok(program);
+        }
+        stack.push(path.canonicalize().unwrap_or_else(|_| path.to_owned()));
+        let mut items = Vec::new();
+        for item in program.items {
+            if let xiuyu_ast::ItemKind::Mod(module) = &item.kind {
+                if module.items.is_none() {
+                    let child = path.with_file_name(format!("{}.xy", module.name.name));
+                    if stack.len() >= 64 {
+                        return Err(format!("模块嵌套过深：{}", child.display()));
+                    }
+                    if child.canonicalize().is_ok_and(|p| stack.contains(&p)) {
+                        return Err(format!("模块循环引用：{} → {}", path.display(), child.display()));
+                    }
+                    let text = load_source(&child)?;
+                    items.extend(expand(&child, &text, sm, stack, diagnostics)?.items);
+                    continue;
+                }
+            }
+            items.push(item);
+        }
+        stack.pop();
+        program.items = items;
+        Ok(program)
+    }
+
+    if !source.contains("模块") {
+        let file = sm.add_file(path.display().to_string(), source);
+        return Ok(check_source(file, source));
+    }
+    let mut diagnostics = Vec::new();
+    let program = expand(path, source, sm, &mut Vec::new(), &mut diagnostics)?;
+    Ok(check_parsed(program, diagnostics))
+}
+
+fn check_parsed(program: Program, parse_diags: Vec<Diagnostic>) -> CheckedProgram {
     if has_errors(&parse_diags) {
         return CheckedProgram {
             program,
@@ -265,6 +318,25 @@ pub fn run_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_modules_keep_spans_and_reject_cycles() {
+        let dir = temp_exe_path("xy_mod");
+        std::fs::create_dir(&dir).unwrap();
+        let entry = dir.join("主.xy");
+        let child = dir.join("辅助.xy");
+        let source = "模块 辅助; 函数 主() { 打印行!(\"{}\", 答案()); }";
+        std::fs::write(&entry, source).unwrap();
+        std::fs::write(&child, "函数 答案() -> 整64 { 42 }").unwrap();
+        let mut map = SourceMap::new();
+        let result = check_file(&entry, source, &mut map).unwrap();
+        assert!(!has_errors(&result.diagnostics));
+        assert_eq!(result.program.items[0].span.file, FileId(1));
+        std::fs::write(&child, "模块 主;").unwrap();
+        let err = check_file(&entry, source, &mut map).err().unwrap();
+        assert!(err.contains("循环引用"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn check_source_accepts_valid_program() {

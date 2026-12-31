@@ -1851,7 +1851,13 @@ impl<'a> TypeChecker<'a> {
             let arg_ty = self.check_expr(arg, arg_expected.as_ref());
             infer_type_params(pty, &arg_ty, &mut subst);
             let expected_after = substitute_type(pty, &subst);
-            if !is_compatible(&expected_after, &arg_ty) {
+            // 只读内建接口也可借用字串，不把普通 &字串 隐式转换为拥有所有权的字串。
+            let borrowed_text = matches!(
+                display,
+                "字串.等于" | "读文件" | "写文件" | "调用命令" | "字串转整64"
+            ) && expected_after == Type::String
+                && matches!(&arg_ty, Type::Ref { inner, .. } if **inner == Type::String);
+            if !borrowed_text && !is_compatible(&expected_after, &arg_ty) {
                 self.diagnostics.push(
                     Diagnostic::error(
                         ERR_TYPE_MISMATCH,

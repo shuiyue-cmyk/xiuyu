@@ -1,0 +1,2 @@
+# This runtime is copied verbatim into the fixed-point C source.
+crates/xiuyu-codegen/src/c_runtime.c text eol=lf

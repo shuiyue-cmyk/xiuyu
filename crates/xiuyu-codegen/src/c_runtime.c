@@ -1,19 +1,38 @@
 /* 锈语 (Xiuyu) C99 原生后端内联运行时 —— 零外部依赖 */
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #include <io.h>
 #include <fcntl.h>
+#else
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/wait.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <wchar.h>
+#include <errno.h>
+#include <limits.h>
 
-/* ── 基础字符串类型 XiuyuStr ── */
+/* ── 基础字符串类型 XiuyuStr ──
+ * cap / owned 用于可变字符串的几何扩容：
+ * 仅 owned 且 cap 充足的堆缓冲区可原地追加；字面量、切片等共享视图只读，
+ * 追加时总是分配新缓冲区，绝不改写或 realloc 静态/共享数据。
+ */
 typedef struct {
     const char* data;
     int64_t len;
+    int64_t cap;
+    int owned;
 } XiuyuStr;
 
 /* ── 基础整数向量 XiuyuVecI64 ── */
@@ -222,6 +241,8 @@ XiuyuStr xy_buf_finish(XyBuf* b) {
     XiuyuStr s;
     s.data = b->data;
     s.len = b->len;
+    s.cap = b->cap;
+    s.owned = 1;
     return s;
 }
 
@@ -280,6 +301,8 @@ XiuyuStr xy_str_from_len(const char* data, int64_t len) {
     XiuyuStr s;
     s.data = data;
     s.len = len;
+    s.cap = 0;
+    s.owned = 0;
     return s;
 }
 
@@ -307,9 +330,18 @@ int64_t xy_str_len(XiuyuStr s) {
 }
 
 XiuyuStr xy_str_alloc(int64_t len) {
-    char* buf = (char*)xy_alloc(len + 1);
+    char* buf;
+    XiuyuStr s;
+    if (len < 0) {
+        len = 0;
+    }
+    buf = (char*)xy_alloc(len + 1);
     buf[len] = '\0';
-    return xy_str_from_len(buf, len);
+    s.data = buf;
+    s.len = len;
+    s.cap = len + 1;
+    s.owned = 1;
+    return s;
 }
 
 XiuyuStr xy_str_clone(XiuyuStr s) {
@@ -331,13 +363,66 @@ XiuyuStr xy_str_concat(XiuyuStr a, XiuyuStr b) {
     return r;
 }
 
+/* 为可增长字符串预留 extra 个额外字节（不含结尾 NUL）。
+ * 采用几何（倍增）扩容；若当前缓冲区是静态/共享视图（owned == 0），
+ * 总是分配新堆缓冲区并复制，绝不直接 realloc 外部/共享指针。 */
+static void xy_str_reserve_extra(XiuyuStr* s, int64_t extra) {
+    int64_t need;
+    int64_t newcap;
+    char* nb;
+    if (extra <= 0) {
+        return;
+    }
+    if (s->len < 0 || extra > INT64_MAX - s->len - 1) {
+        xy_panic_str("字串长度溢出");
+    }
+    need = s->len + extra + 1;
+    if (s->owned && s->cap >= need) {
+        return;
+    }
+    if (s->owned && s->cap > s->len) {
+        newcap = s->cap;
+        if (newcap < 64) {
+            newcap = 64;
+        }
+        while (newcap < need) {
+            if (newcap > INT64_MAX / 2) {
+                newcap = need;
+                break;
+            }
+            newcap *= 2;
+        }
+    } else {
+        newcap = need < 64 ? 64 : need;
+    }
+    nb = (char*)xy_alloc(newcap);
+    if (s->len > 0 && s->data) {
+        memcpy(nb, s->data, (size_t)s->len);
+    }
+    nb[s->len] = '\0';
+    s->data = nb;
+    s->cap = newcap;
+    s->owned = 1;
+}
+
+static void xy_str_push_byte(XiuyuStr* s, int64_t byte) {
+    if (byte < 0 || byte > 127) {
+        return;
+    }
+    xy_str_reserve_extra(s, 1);
+    ((char*)s->data)[s->len] = (char)byte;
+    s->len += 1;
+    ((char*)s->data)[s->len] = '\0';
+}
+
 void xy_str_append(XiuyuStr* a, XiuyuStr b) {
     if (b.len <= 0) {
         return;
     }
-    XiuyuStr r = xy_str_concat(*a, b);
-    a->data = r.data;
-    a->len = r.len;
+    xy_str_reserve_extra(a, b.len);
+    memcpy((void*)(a->data + a->len), b.data, (size_t)b.len);
+    a->len += b.len;
+    ((char*)a->data)[a->len] = '\0';
 }
 
 int xy_str_eq(XiuyuStr a, XiuyuStr b) {
@@ -379,6 +464,90 @@ int xy_str_cmp(XiuyuStr a, XiuyuStr b) {
         return 1;
     }
     return 0;
+}
+
+/* 判断 pos 是否为合法的 UTF-8 代码点边界（0 与 len 恒为边界）。 */
+static int xy_utf8_is_boundary(const char* data, int64_t len, int64_t pos) {
+    if (pos < 0 || pos > len) {
+        return 0;
+    }
+    if (pos == 0 || pos == len) {
+        return 1;
+    }
+    return (((unsigned char)data[pos]) & 0xC0) != 0x80;
+}
+
+/* 严格校验一段字节是否为合法 UTF-8（拒绝过长编码、代理区与超范围码点）。 */
+static int xy_utf8_validate(const char* data, int64_t len) {
+    int64_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)data[i];
+        if (c < 0x80) {
+            i++;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= len || (((unsigned char)data[i + 1]) & 0xC0) != 0x80) {
+                return 0;
+            }
+            i += 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            unsigned char c1;
+            unsigned char c2;
+            uint32_t cp;
+            if (i + 2 >= len) {
+                return 0;
+            }
+            c1 = (unsigned char)data[i + 1];
+            c2 = (unsigned char)data[i + 2];
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) {
+                return 0;
+            }
+            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(c1 & 0x3F) << 6) | (uint32_t)(c2 & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                return 0;
+            }
+            i += 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            unsigned char c1;
+            unsigned char c2;
+            unsigned char c3;
+            uint32_t cp;
+            if (i + 3 >= len) {
+                return 0;
+            }
+            c1 = (unsigned char)data[i + 1];
+            c2 = (unsigned char)data[i + 2];
+            c3 = (unsigned char)data[i + 3];
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) {
+                return 0;
+            }
+            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(c1 & 0x3F) << 12) |
+                 ((uint32_t)(c2 & 0x3F) << 6) | (uint32_t)(c3 & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) {
+                return 0;
+            }
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 按 UTF-8 字节半开区间 [start, end) 切片；区间或边界不合法时返回空串。 */
+static XiuyuStr xy_str_slice_bytes(XiuyuStr s, int64_t start, int64_t end) {
+    if (start < 0 || end < start || end > s.len) {
+        return xy_str_new();
+    }
+    if (!xy_utf8_is_boundary(s.data, s.len, start) || !xy_utf8_is_boundary(s.data, s.len, end)) {
+        return xy_str_new();
+    }
+    if (end == start) {
+        return xy_str_new();
+    }
+    if (!xy_utf8_validate(s.data + start, end - start)) {
+        return xy_str_new();
+    }
+    return xy_str_from_len(s.data + start, end - start);
 }
 
 XiuyuStr xy_str_upper(XiuyuStr s) {
@@ -469,6 +638,7 @@ int xy_parse_i64(XiuyuStr s, int64_t* out) {
     int64_t i = 0;
     int neg = 0;
     uint64_t v = 0;
+    uint64_t limit;
     s = xy_str_trim(s);
     if (s.len == 0) {
         return 0;
@@ -480,14 +650,28 @@ int xy_parse_i64(XiuyuStr s, int64_t* out) {
     if (i >= s.len) {
         return 0;
     }
+    limit = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
     for (; i < s.len; i++) {
         char c = s.data[i];
+        unsigned d;
         if (c < '0' || c > '9') {
             return 0;
         }
-        v = v * 10 + (uint64_t)(c - '0');
+        d = (unsigned)(c - '0');
+        if (v > (limit - (uint64_t)d) / 10u) {
+            return 0;
+        }
+        v = v * 10u + (uint64_t)d;
     }
-    *out = neg ? -(int64_t)v : (int64_t)v;
+    if (neg) {
+        if (v == (uint64_t)INT64_MAX + 1u) {
+            *out = INT64_MIN;
+        } else {
+            *out = -(int64_t)v;
+        }
+    } else {
+        *out = (int64_t)v;
+    }
     return 1;
 }
 
@@ -1623,9 +1807,12 @@ XyVal xy_cast_int(XyVal v) {
             return xy_int(out);
         }
         {
-            char tmp[256];
-            snprintf(tmp, sizeof(tmp), "无法将字串 `%s` 转换为整数", u.u.s.data);
-            xy_panic_str(tmp);
+            XyBuf b;
+            xy_buf_init(&b);
+            xy_buf_push_cstr(&b, "无法将字串 `");
+            xy_buf_push_str(&b, u.u.s);
+            xy_buf_push_cstr(&b, "` 转换为整数");
+            xy_panic_str(b.data);
         }
     }
     xy_panic_str("无法转换为整数");
@@ -1646,9 +1833,12 @@ XyVal xy_cast_float(XyVal v) {
             return xy_float(out);
         }
         {
-            char tmp[256];
-            snprintf(tmp, sizeof(tmp), "无法将字串 `%s` 转换为浮点数", u.u.s.data);
-            xy_panic_str(tmp);
+            XyBuf b;
+            xy_buf_init(&b);
+            xy_buf_push_cstr(&b, "无法将字串 `");
+            xy_buf_push_str(&b, u.u.s);
+            xy_buf_push_cstr(&b, "` 转换为浮点数");
+            xy_panic_str(b.data);
         }
     }
     xy_panic_str("无法转换为浮点数");
@@ -2170,9 +2360,41 @@ XyVal xy_builtin_method(XyVal* target, const char* name, int64_t nargs, XyVal* a
             xy_check_nargs(name, nargs, 0);
             return xy_int(xy_str_len(*s));
         }
-        if (strcmp(name, "字节长度") == 0) {
+        if (strcmp(name, "字节长度") == 0 || strcmp(name, "字节长") == 0) {
             xy_check_nargs(name, nargs, 0);
             return xy_int(s->len);
+        }
+        if (strcmp(name, "按字节取") == 0) {
+            int64_t idx;
+            xy_check_nargs(name, nargs, 1);
+            idx = xy_parse_i64_arg(args[0]);
+            if (idx < 0 || idx >= s->len) {
+                return xy_int(-1);
+            }
+            return xy_int((int64_t)(unsigned char)s->data[idx]);
+        }
+        if (strcmp(name, "切片") == 0) {
+            int64_t start;
+            int64_t end;
+            xy_check_nargs(name, nargs, 2);
+            start = xy_parse_i64_arg(args[0]);
+            end = xy_parse_i64_arg(args[1]);
+            return xy_str_val_owned(xy_str_slice_bytes(*s, start, end));
+        }
+        if (strcmp(name, "推入字节") == 0) {
+            int64_t byte;
+            xy_check_nargs(name, nargs, 1);
+            byte = xy_parse_i64_arg(args[0]);
+            xy_str_push_byte(s, byte);
+            return xy_unit();
+        }
+        if (strcmp(name, "等于") == 0) {
+            XyVal a;
+            XiuyuStr other;
+            xy_check_nargs(name, nargs, 1);
+            a = xy_unref(args[0]);
+            other = a.tag == XY_STR ? a.u.s : xy_value_to_str(a);
+            return xy_bool(xy_str_eq(*s, other));
         }
         if (strcmp(name, "克隆") == 0) {
             xy_check_nargs(name, nargs, 0);
@@ -2672,4 +2894,688 @@ int64_t xy_parse_i64_arg(XyVal v) {
         xy_panic_str("期望整数参数");
     }
     return u.u.i;
+}
+
+/* ── 运行时全局内置函数（OS / 文件 / 进程 / 转换） ── */
+
+static XiuyuStr xy_str_from_cstr_owned(const char* s, int64_t len) {
+    XiuyuStr r = xy_str_alloc(len);
+    if (len > 0 && s) {
+        memcpy((void*)r.data, s, (size_t)len);
+    }
+    return r;
+}
+
+static XiuyuStr xy_arg_to_str(XyVal v) {
+    XyVal u = xy_unref(v);
+    if (u.tag == XY_STR) {
+        return u.u.s;
+    }
+    return xy_value_to_str(u);
+}
+
+static XyVal xy_file_error_result(const char* prefix, XiuyuStr path) {
+    XyBuf b;
+    xy_buf_init(&b);
+    xy_buf_push_cstr(&b, prefix);
+    xy_buf_push_cstr(&b, " `");
+    xy_buf_push_str(&b, path);
+    xy_buf_push_cstr(&b, "`");
+    return xy_err(xy_str_val_owned(xy_buf_finish(&b)));
+}
+
+/* ── 命令行参数捕获 ── */
+static int64_t xy_saved_argc = 0;
+static char** xy_saved_argv = 0;
+
+static void xy_args_clear(void) {
+    int64_t i;
+    if (xy_saved_argv) {
+        for (i = 0; i < xy_saved_argc; i++) {
+            free(xy_saved_argv[i]);
+        }
+        free(xy_saved_argv);
+    }
+    xy_saved_argv = 0;
+    xy_saved_argc = 0;
+}
+
+static void xy_args_set_owned(int64_t argc, char** argv) {
+    xy_saved_argc = argc;
+    xy_saved_argv = argv;
+}
+
+static void xy_args_set_from_bytes(int argc, char** argv) {
+    char** list;
+    int i;
+    if (argc <= 0 || !argv) {
+        list = (char**)xy_alloc((int64_t)sizeof(char*));
+        xy_args_set_owned(0, list);
+        return;
+    }
+    list = (char**)xy_alloc((int64_t)((size_t)argc * sizeof(char*)));
+    for (i = 0; i < argc; i++) {
+        const char* s = argv[i] ? argv[i] : "";
+        size_t len = strlen(s);
+        char* d = (char*)xy_alloc((int64_t)len + 1);
+        memcpy(d, s, len + 1);
+        list[i] = d;
+    }
+    xy_args_set_owned((int64_t)argc, list);
+}
+
+#ifdef _WIN32
+static char* xy_wide_to_utf8_alloc(const wchar_t* w, int wlen, int64_t* out_len) {
+    int n;
+    char* out;
+    if (wlen < 0) {
+        return 0;
+    }
+    if (wlen == 0) {
+        out = (char*)xy_alloc(1);
+        out[0] = '\0';
+        if (out_len) {
+            *out_len = 0;
+        }
+        return out;
+    }
+    n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, 0, 0, 0, 0);
+    if (n <= 0) {
+        return 0;
+    }
+    out = (char*)xy_alloc((int64_t)n + 1);
+    if (WideCharToMultiByte(CP_UTF8, 0, w, wlen, out, n, 0, 0) <= 0) {
+        free(out);
+        return 0;
+    }
+    out[n] = '\0';
+    if (out_len) {
+        *out_len = (int64_t)n;
+    }
+    return out;
+}
+
+static void xy_args_set_from_wide(int wargc, LPWSTR* wargv) {
+    char** list;
+    int i;
+    list = (char**)xy_alloc((int64_t)((wargc > 0 ? (size_t)wargc : 1u) * sizeof(char*)));
+    for (i = 0; i < wargc; i++) {
+        size_t wlen = wcslen(wargv[i]);
+        int64_t n = 0;
+        char* s;
+        if (wlen > (size_t)INT_MAX) {
+            s = 0;
+        } else {
+            s = xy_wide_to_utf8_alloc(wargv[i], (int)wlen, &n);
+        }
+        if (!s) {
+            s = (char*)xy_alloc(1);
+            s[0] = '\0';
+        }
+        list[i] = s;
+    }
+    xy_args_set_owned((int64_t)wargc, list);
+}
+
+static wchar_t* xy_utf8_to_wide_checked(XiuyuStr s, int* ok) {
+    int n;
+    wchar_t* w;
+    *ok = 0;
+    if (s.len < 0 || s.len > (int64_t)(INT_MAX / 2)) {
+        return 0;
+    }
+    if (s.len > 0 && memchr(s.data, 0, (size_t)s.len) != 0) {
+        return 0;
+    }
+    if (s.len == 0) {
+        w = (wchar_t*)xy_alloc((int64_t)sizeof(wchar_t));
+        w[0] = L'\0';
+        *ok = 1;
+        return w;
+    }
+    n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data, (int)s.len, 0, 0);
+    if (n <= 0) {
+        return 0;
+    }
+    w = (wchar_t*)xy_alloc((int64_t)(((size_t)n + 1u) * sizeof(wchar_t)));
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data, (int)s.len, w, n) <= 0) {
+        free(w);
+        return 0;
+    }
+    w[n] = L'\0';
+    *ok = 1;
+    return w;
+}
+#else
+static char* xy_str_to_cstr_checked(XiuyuStr s, int* ok) {
+    char* p;
+    *ok = 0;
+    if (s.len < 0) {
+        return 0;
+    }
+    if (s.len > 0 && memchr(s.data, 0, (size_t)s.len) != 0) {
+        return 0;
+    }
+    p = (char*)xy_alloc(s.len + 1);
+    if (s.len > 0) {
+        memcpy(p, s.data, (size_t)s.len);
+    }
+    p[s.len] = '\0';
+    *ok = 1;
+    return p;
+}
+#endif
+
+void xy_init_args(int argc, char** argv) {
+    xy_args_clear();
+#ifdef _WIN32
+    {
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv) {
+            int use_wide = 0;
+            if (wargc > 0 && argc == wargc && argv && argv[0]) {
+                char* w0u8 = xy_wide_to_utf8_alloc(wargv[0], (int)wcslen(wargv[0]), 0);
+                if (w0u8 && strcmp(w0u8, argv[0]) == 0) {
+                    use_wide = 1;
+                }
+                if (w0u8) {
+                    free(w0u8);
+                }
+                if (!use_wide) {
+                    int need = WideCharToMultiByte(CP_ACP, 0, wargv[0], -1, 0, 0, 0, 0);
+                    if (need > 0) {
+                        char* tmp = (char*)xy_alloc((int64_t)need);
+                        if (WideCharToMultiByte(CP_ACP, 0, wargv[0], -1, tmp, need, 0, 0) > 0 &&
+                            strcmp(tmp, argv[0]) == 0) {
+                            use_wide = 1;
+                        }
+                        free(tmp);
+                    }
+                }
+            }
+            if (use_wide) {
+                xy_args_set_from_wide(wargc, wargv);
+                LocalFree(wargv);
+                return;
+            }
+            LocalFree(wargv);
+        }
+    }
+#endif
+    xy_args_set_from_bytes(argc, argv);
+}
+
+static XyVal xy_rt_read_file_impl(XiuyuStr path) {
+    FILE* f = 0;
+#ifdef _WIN32
+    {
+        int ok = 0;
+        wchar_t* wpath = xy_utf8_to_wide_checked(path, &ok);
+        if (!wpath) {
+            return xy_file_error_result("文件路径无效：", path);
+        }
+        f = _wfopen(wpath, L"rb");
+        free(wpath);
+    }
+#else
+    {
+        int ok = 0;
+        char* cpath = xy_str_to_cstr_checked(path, &ok);
+        if (!cpath) {
+            return xy_file_error_result("文件路径无效：", path);
+        }
+        f = fopen(cpath, "rb");
+        free(cpath);
+    }
+#endif
+    if (!f) {
+        return xy_file_error_result("无法打开文件：", path);
+    }
+    {
+        int64_t cap = 4096;
+        int64_t len = 0;
+        char* buf = (char*)xy_alloc(cap);
+        for (;;) {
+            size_t want;
+            size_t got;
+            if (len + 1 >= cap) {
+                int64_t newcap;
+                if (cap > INT64_MAX / 2) {
+                    fclose(f);
+                    free(buf);
+                    return xy_file_error_result("文件过大：", path);
+                }
+                newcap = cap * 2;
+                buf = (char*)xy_realloc(buf, newcap);
+                cap = newcap;
+            }
+            want = (size_t)(cap - len - 1);
+            got = fread(buf + len, 1, want, f);
+            len += (int64_t)got;
+            if (got < want) {
+                if (ferror(f)) {
+                    fclose(f);
+                    free(buf);
+                    return xy_file_error_result("读取文件失败：", path);
+                }
+                break;
+            }
+        }
+        if (fclose(f) != 0) {
+            free(buf);
+            return xy_file_error_result("关闭文件失败：", path);
+        }
+        if (!xy_utf8_validate(buf, len)) {
+            free(buf);
+            return xy_file_error_result("文件不是有效的 UTF-8：", path);
+        }
+        buf[len] = '\0';
+        {
+            XiuyuStr s;
+            s.data = buf;
+            s.len = len;
+            s.cap = cap;
+            s.owned = 1;
+            return xy_ok(xy_str_val_owned(s));
+        }
+    }
+}
+
+static XyVal xy_rt_write_file_impl(XiuyuStr path, XiuyuStr content) {
+    FILE* f = 0;
+#ifdef _WIN32
+    {
+        int ok = 0;
+        wchar_t* wpath = xy_utf8_to_wide_checked(path, &ok);
+        if (!wpath) {
+            return xy_file_error_result("文件路径无效：", path);
+        }
+        f = _wfopen(wpath, L"wb");
+        free(wpath);
+    }
+#else
+    {
+        int ok = 0;
+        char* cpath = xy_str_to_cstr_checked(path, &ok);
+        if (!cpath) {
+            return xy_file_error_result("文件路径无效：", path);
+        }
+        f = fopen(cpath, "wb");
+        free(cpath);
+    }
+#endif
+    if (!f) {
+        return xy_file_error_result("无法打开文件进行写入：", path);
+    }
+    if (content.len > 0) {
+        size_t written = fwrite(content.data, 1, (size_t)content.len, f);
+        if (written != (size_t)content.len) {
+            fclose(f);
+            return xy_file_error_result("写入文件失败：", path);
+        }
+    }
+    if (fclose(f) != 0) {
+        return xy_file_error_result("关闭文件失败：", path);
+    }
+    return xy_ok(xy_unit());
+}
+
+#ifdef _WIN32
+typedef struct {
+    wchar_t* data;
+    int64_t len;
+    int64_t cap;
+} XyWBuf;
+
+static void xy_wbuf_init(XyWBuf* b) {
+    b->cap = 256;
+    b->len = 0;
+    b->data = (wchar_t*)xy_alloc((int64_t)((size_t)b->cap * sizeof(wchar_t)));
+    b->data[0] = L'\0';
+}
+
+static void xy_wbuf_reserve(XyWBuf* b, int64_t extra) {
+    int64_t need;
+    int64_t nc;
+    if (extra <= 0) {
+        return;
+    }
+    if (b->len < 0 || extra > INT64_MAX - b->len - 1) {
+        xy_panic_str("命令行过长");
+    }
+    need = b->len + extra + 1;
+    if (need <= b->cap) {
+        return;
+    }
+    nc = b->cap;
+    while (nc < need) {
+        if (nc > INT64_MAX / 2) {
+            nc = need;
+            break;
+        }
+        nc *= 2;
+    }
+    if (nc > (int64_t)(INT64_MAX / (int64_t)sizeof(wchar_t))) {
+        xy_panic_str("命令行过长");
+    }
+    b->data = (wchar_t*)xy_realloc(b->data, nc * (int64_t)sizeof(wchar_t));
+    b->cap = nc;
+}
+
+static void xy_wbuf_push_n(XyWBuf* b, const wchar_t* s, int64_t n) {
+    xy_wbuf_reserve(b, n);
+    if (n > 0) {
+        memcpy(b->data + b->len, s, (size_t)n * sizeof(wchar_t));
+    }
+    b->len += n;
+    b->data[b->len] = L'\0';
+}
+
+static void xy_wbuf_push_ch(XyWBuf* b, wchar_t c) {
+    xy_wbuf_reserve(b, 1);
+    b->data[b->len++] = c;
+    b->data[b->len] = L'\0';
+}
+
+/* 按 Windows C 运行时命令行解析规则引用单个参数（直接传参，不经过 shell）。 */
+static void xy_wbuf_quote_arg(XyWBuf* b, const wchar_t* arg, int64_t len) {
+    int64_t i;
+    int64_t backslashes = 0;
+    int need_quote = (len == 0);
+    if (!need_quote) {
+        for (i = 0; i < len; i++) {
+            wchar_t c = arg[i];
+            if (c == L' ' || c == L'\t' || c == L'\n' || c == L'\r' || c == L'\v' || c == L'"') {
+                need_quote = 1;
+                break;
+            }
+        }
+    }
+    if (!need_quote) {
+        xy_wbuf_push_n(b, arg, len);
+        return;
+    }
+    xy_wbuf_push_ch(b, L'"');
+    for (i = 0; i < len; i++) {
+        wchar_t c = arg[i];
+        if (c == L'\\') {
+            backslashes++;
+        } else if (c == L'"') {
+            int64_t k;
+            for (k = 0; k < backslashes * 2 + 1; k++) {
+                xy_wbuf_push_ch(b, L'\\');
+            }
+            xy_wbuf_push_ch(b, L'"');
+            backslashes = 0;
+        } else {
+            int64_t k;
+            for (k = 0; k < backslashes; k++) {
+                xy_wbuf_push_ch(b, L'\\');
+            }
+            backslashes = 0;
+            xy_wbuf_push_ch(b, c);
+        }
+    }
+    {
+        int64_t k;
+        for (k = 0; k < backslashes * 2; k++) {
+            xy_wbuf_push_ch(b, L'\\');
+        }
+    }
+    xy_wbuf_push_ch(b, L'"');
+}
+
+static int64_t xy_rt_run_command_win(XiuyuStr prog, XyVal vec) {
+    int ok = 0;
+    wchar_t* wprog;
+    int64_t wplen;
+    XyWBuf wb;
+    int64_t i;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    BOOL created;
+    DWORD code = 0;
+    int has_sep = 0;
+    wprog = xy_utf8_to_wide_checked(prog, &ok);
+    if (!wprog) {
+        return -1;
+    }
+    wplen = (int64_t)wcslen(wprog);
+    for (i = 0; i < wplen; i++) {
+        if (wprog[i] == L'/' || wprog[i] == L'\\') {
+            has_sep = 1;
+            break;
+        }
+    }
+    xy_wbuf_init(&wb);
+    xy_wbuf_quote_arg(&wb, wprog, wplen);
+    for (i = 0; i < vec.u.v->len; i++) {
+        XiuyuStr a = xy_arg_to_str(vec.u.v->items[i]);
+        wchar_t* wa;
+        int64_t walen;
+        wa = xy_utf8_to_wide_checked(a, &ok);
+        if (!wa) {
+            free(wb.data);
+            free(wprog);
+            return -1;
+        }
+        walen = (int64_t)wcslen(wa);
+        xy_wbuf_push_ch(&wb, L' ');
+        xy_wbuf_quote_arg(&wb, wa, walen);
+        free(wa);
+    }
+    memset(&si, 0, sizeof(si));
+    si.cb = (DWORD)sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    /* 含路径分隔符时显式指定应用路径（兼容正斜杠与空格路径）；
+     * 仅文件名时留空，让系统按 PATH 搜索。 */
+    created = CreateProcessW(has_sep ? wprog : 0, wb.data, 0, 0, TRUE, 0, 0, 0, &si, &pi);
+    free(wb.data);
+    free(wprog);
+    if (!created) {
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    if (WaitForSingleObject(pi.hProcess, INFINITE) != WAIT_OBJECT_0) {
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    if (!GetExitCodeProcess(pi.hProcess, &code)) {
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    CloseHandle(pi.hProcess);
+    return (int64_t)(int32_t)code;
+}
+#else
+static int64_t xy_rt_run_command_posix(XiuyuStr prog, XyVal vec) {
+    int64_t n = vec.u.v->len;
+    int64_t i;
+    char** argv;
+    int fds[2];
+    pid_t pid;
+    int have = 0;
+    int status = 0;
+    int exec_err = 0;
+    int ok = 0;
+    char* p0;
+    argv = (char**)xy_alloc((int64_t)(((size_t)n + 2u) * sizeof(char*)));
+    p0 = xy_str_to_cstr_checked(prog, &ok);
+    if (!p0) {
+        free(argv);
+        return -1;
+    }
+    argv[0] = p0;
+    for (i = 0; i < n; i++) {
+        XiuyuStr a = xy_arg_to_str(vec.u.v->items[i]);
+        char* c = xy_str_to_cstr_checked(a, &ok);
+        if (!c) {
+            int64_t k;
+            for (k = 0; k <= i; k++) {
+                free(argv[k]);
+            }
+            free(argv);
+            return -1;
+        }
+        argv[i + 1] = c;
+    }
+    argv[n + 1] = 0;
+    if (pipe(fds) != 0) {
+        for (i = 0; i <= n; i++) {
+            free(argv[i]);
+        }
+        free(argv);
+        return -1;
+    }
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        for (i = 0; i <= n; i++) {
+            free(argv[i]);
+        }
+        free(argv);
+        return -1;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        execvp(argv[0], argv);
+        {
+            int e = errno;
+            ssize_t w = write(fds[1], &e, sizeof(e));
+            (void)w;
+        }
+        _exit(127);
+    }
+    close(fds[1]);
+    while (have < (int)sizeof(int)) {
+        ssize_t r = read(fds[0], ((char*)&exec_err) + have, sizeof(int) - (size_t)have);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        have += (int)r;
+    }
+    close(fds[0]);
+    for (i = 0; i <= n; i++) {
+        free(argv[i]);
+    }
+    free(argv);
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    if (have == (int)sizeof(int)) {
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return (int64_t)WEXITSTATUS(status);
+    }
+    return -1;
+}
+#endif
+
+XyVal xy_builtin_fn(const char* name, int64_t nargs, XyVal* args) {
+    if (name && strncmp(name, "标准::", strlen("标准::")) == 0) {
+        name += strlen("标准::");
+    }
+    if (!name) {
+        xy_panic_str("内置函数名称为空");
+    }
+    if (strcmp(name, "命令行参数") == 0) {
+        XyVecData* v;
+        XyVal r;
+        int64_t i;
+        xy_check_nargs(name, nargs, 0);
+        v = xy_vec_data_new(xy_saved_argc > 0 ? xy_saved_argc : 4);
+        for (i = 0; i < xy_saved_argc; i++) {
+            const char* s = xy_saved_argv[i] ? xy_saved_argv[i] : "";
+            int64_t len = (int64_t)strlen(s);
+            xy_vec_push_data(v, xy_str_val_owned(xy_str_from_cstr_owned(s, len)));
+        }
+        memset(&r, 0, sizeof(r));
+        r.tag = XY_VEC;
+        r.u.v = v;
+        return r;
+    }
+    if (strcmp(name, "读文件") == 0) {
+        XiuyuStr path;
+        xy_check_nargs(name, nargs, 1);
+        path = xy_arg_to_str(args[0]);
+        return xy_rt_read_file_impl(path);
+    }
+    if (strcmp(name, "写文件") == 0) {
+        XiuyuStr path;
+        XiuyuStr content;
+        xy_check_nargs(name, nargs, 2);
+        path = xy_arg_to_str(args[0]);
+        content = xy_arg_to_str(args[1]);
+        return xy_rt_write_file_impl(path, content);
+    }
+    if (strcmp(name, "调用命令") == 0) {
+        XyVal prog;
+        XyVal argv_val;
+        XiuyuStr prog_s;
+        xy_check_nargs(name, nargs, 2);
+        prog = xy_unref(args[0]);
+        argv_val = xy_unref(args[1]);
+        if (argv_val.tag != XY_VEC) {
+            xy_panic_str("`调用命令` 的第二个参数必须是字串向量");
+        }
+        prog_s = prog.tag == XY_STR ? prog.u.s : xy_value_to_str(prog);
+#ifdef _WIN32
+        return xy_int(xy_rt_run_command_win(prog_s, argv_val));
+#else
+        return xy_int(xy_rt_run_command_posix(prog_s, argv_val));
+#endif
+    }
+    if (strcmp(name, "退出") == 0) {
+        int64_t code;
+        xy_check_nargs(name, nargs, 1);
+        code = xy_parse_i64_arg(args[0]);
+        fflush(stdout);
+        fflush(stderr);
+        exit((int)code);
+        return xy_unit();
+    }
+    if (strcmp(name, "整64转字串") == 0) {
+        int64_t value;
+        char tmp[32];
+        int n;
+        xy_check_nargs(name, nargs, 1);
+        value = xy_parse_i64_arg(args[0]);
+        n = snprintf(tmp, sizeof(tmp), "%lld", (long long)value);
+        if (n < 0) {
+            n = 0;
+        }
+        return xy_str_val_owned(xy_str_from_cstr_owned(tmp, (int64_t)n));
+    }
+    if (strcmp(name, "字串转整64") == 0) {
+        XiuyuStr text;
+        int64_t out = 0;
+        xy_check_nargs(name, nargs, 1);
+        text = xy_arg_to_str(args[0]);
+        if (!xy_parse_i64(text, &out)) {
+            out = 0;
+        }
+        return xy_int(out);
+    }
+    {
+        XyBuf b;
+        xy_buf_init(&b);
+        xy_buf_push_cstr(&b, "未知的内置函数 `");
+        xy_buf_push_cstr(&b, name);
+        xy_buf_push_cstr(&b, "`");
+        xy_panic_str(b.data);
+    }
+    return xy_unit();
 }

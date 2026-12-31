@@ -13,7 +13,7 @@ use manifest::{
     create_project, entry_path, find_tests, load_manifest, program_for_test, TARGET_DIR,
 };
 use pipeline::{
-    build_native, check_source, color_enabled, diagnostic_counts, has_errors, load_source, paint,
+    build_native, check_file, color_enabled, diagnostic_counts, has_errors, load_source, paint,
     parse_backend, render_diagnostics_text, run_program,
 };
 use xiuyu_codegen::BackendKind;
@@ -273,8 +273,7 @@ fn load_and_check(
     }
     let source = load_source(&entry)?;
     let mut sm = SourceMap::new();
-    let fid = sm.add_file(entry.display().to_string(), source.clone());
-    let checked = check_source(fid, &source);
+    let checked = check_file(&entry, &source, &mut sm)?;
     if has_errors(&checked.diagnostics) {
         print_err!("{}", render_diagnostics_text(&checked.diagnostics, &sm, color));
         return Ok(Err(1));
@@ -541,8 +540,7 @@ fn run_project_tests(root: &Path, color: bool) -> Result<TestReport, String> {
         .map_err(|e| format!("{}\n", paint(color, ANSI_RED, &format!("错误：{e}"))))?;
 
     let mut sm = SourceMap::new();
-    let fid = sm.add_file(entry.display().to_string(), source.clone());
-    let checked = check_source(fid, &source);
+    let checked = check_file(&entry, &source, &mut sm)?;
     if has_errors(&checked.diagnostics) {
         return Err(render_diagnostics_text(&checked.diagnostics, &sm, color));
     }
