@@ -40,3 +40,19 @@ jobs:
 
       - name: 构建 xiuyu 与 huocang
         run: cargo build -p xiuyu-cli --bin xiuyu --bin huocang
+
+  bootstrap:
+    name: 三阶段自举 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 验证自举不动点、示例输出和中文诊断
+        run: python scripts/verify_bootstrap.py

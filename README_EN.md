@@ -31,6 +31,26 @@ Built as a **12-crate workspace with zero external crates.io dependencies (pure 
 
 ---
 
+## Three-stage bootstrap
+
+The [`xiuyuc` compiler](bootstrap/主.xy) is written in Xiuyu and compiles its own Xiuyu sources. Route A verifies a **fixed point in the generated C source**. Run this from the repository root with stable Rust, Python 3.9 or newer, and a C99-capable GCC.
+
+```bash
+python scripts/verify_bootstrap.py
+```
+
+| Stage | Compiler for `bootstrap/主.xy` and its modules | Output |
+|---|---|---|
+| 0 → 1 | The Rust implementation of `xiuyu` uses its C backend and GCC | `stage1` |
+| 1 → 2 | `stage1` parses, checks and emits C, then invokes GCC | `stage2.c` and `stage2` |
+| 2 → 3 | `stage2` compiles the same sources again | `stage3.c` |
+
+The [verification script](scripts/verify_bootstrap.py) keeps the artifacts in `target/bootstrap/` (executables have an `.exe` suffix on Windows). It compares both C files byte for byte and prints their SHA-256 digests. It also checks all eight examples against the Stage 0 interpreter's stdout, verifies Chinese diagnostics, recompiles a changed module and exercises file I/O and process arguments.
+
+Stages 1 and 2 implement a self-hosting subset with `检查` (check) and `编译` (compile). Run them from the repository root so they can read the shared [C runtime](crates/xiuyu-codegen/src/c_runtime.c). Type, borrow and trait checking are limited. Stage 0 retains the full toolchain, including the formatter, language server, package manager and Rust transpiler.
+
+---
+
 ## Benchmarks
 
 Beyond Simplified Chinese syntax and compile-time ownership checks, Xiuyu is architected for **low-latency developer feedback loops**, **compact native artifacts**, and **minimal toolchain footprint**:
@@ -336,7 +356,7 @@ Xiuyu is currently at `v0.1.0` (early experimental release):
 
 - **Async Runtime**: `异步` and `等待` are parsed and type-checked, and evaluated synchronously in the interpreter; a dedicated async executor is not yet implemented.
 - **Dynamic Dispatch**: Polymorphism currently relies on generics and static dispatch; `dyn` trait objects are not yet supported.
-- **Multi-File Modules**: `模块` and `使用` syntax is parsed, while cross-file module loading and dependency resolution remain planned.
+- **Multi-file modules** load a sibling `名称.xy` for each top-level `模块 名称;` into a shared scope. Package dependency resolution remains planned.
 - **Borrow Checker Scope**: Uses a last-use NLL pre-pass model; full cross-function explicit lifetime constraint solving is not yet implemented.
 - **Backend Coverage**: The MIR interpreter serves as the reference execution engine; C99 and Rust codegen backends target the core language subset defined in `SPEC.md`.
 
