@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img" aria-label="锈语 (Xiuyu) 与 Rust 性能基准对比图">
+  <defs>
+    <linearGradient id="xyBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="xyBarBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="badgeBg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c2d12" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#9a3412" stop-opacity="0.55"/>
+    </linearGradient>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="0.5" y="0.5" width="959" height="559" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="42" class="font" fill="#f0f6fc" font-size="20" font-weight="700">锈语 (Xiuyu) v0.1 — 开发反馈闭环与编译产物性能基准</text>
+  <text x="32" y="65" class="font" fill="#8b949e" font-size="12.5">数值越低越好（Lower is better）· 5–9 次运行中位数 · Windows 11 (AMD64) · rustc 1.97.1 · GCC 16.2.0</text>
+  <!-- Legend -->
+  <rect x="650" y="28" width="12" height="12" rx="3" fill="url(#xyBar)"/>
+  <text x="668" y="38.5" class="font" fill="#e6edf3" font-size="12" font-weight="600">Xiuyu (锈语)</text>
+  <rect x="762" y="28" width="12" height="12" rx="3" fill="#4b5563"/>
+  <text x="780" y="38.5" class="font" fill="#9ca3af" font-size="12">rustc</text>
+  <rect x="832" y="28" width="12" height="12" rx="3" fill="#30363d" stroke="#484f58" stroke-width="1"/>
+  <text x="850" y="38.5" class="font" fill="#9ca3af" font-size="12">cargo</text>
+  <line x1="32" y1="80" x2="928" y2="80" stroke="#21262d" stroke-width="1"/>
+
+  <!-- ==================== PANEL 1: Static Check Latency ==================== -->
+  <rect x="32" y="96" width="436" height="196" rx="10" fill="#161b22" stroke="#262c36" stroke-width="1"/>
+  <text x="50" y="124" class="font" fill="#f0f6fc" font-size="14.5" font-weight="600">静态类型与借用检查延迟 (ms)</text>
+  <rect x="336" y="107" width="116" height="24" rx="12" fill="url(#badgeBg)" stroke="#f97316" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="394" y="123" text-anchor="middle" class="font" fill="#fdba74" font-size="11.5" font-weight="700">15.7× 快于 cargo</text>
+
+  <!-- Bar 1.1: Xiuyu check (35.9 / 565.2 * 250 = 15.9px) -->
+  <text x="50" y="164" class="font" fill="#e6edf3" font-size="12.5" font-weight="600">xiuyu 检查</text>
+  <rect x="150" y="149" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="150" y="149" width="16" height="22" rx="4" fill="url(#xyBar)"/>
+  <text x="174" y="164.5" class="mono" fill="#fb923c" font-size="12.5" font-weight="700">35.9 ms</text>
+  <text x="242" y="164.5" class="font" fill="#8b949e" font-size="11">(4.8× 快于 rustc)</text>
+
+  <!-- Bar 1.2: rustc (171.2 / 565.2 * 248 = 75.1px) -->
+  <text x="50" y="208" class="mono" fill="#9ca3af" font-size="12">rustc check</text>
+  <rect x="150" y="193" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="150" y="193" width="75" height="22" rx="4" fill="#4b5563"/>
+  <text x="233" y="208.5" class="mono" fill="#c9d1d9" font-size="12">171.2 ms</text>
+
+  <!-- Bar 1.3: cargo check (565.2 = 248px) -->
+  <text x="50" y="252" class="mono" fill="#9ca3af" font-size="12">cargo check</text>
+  <rect x="150" y="237" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="150" y="237" width="248" height="22" rx="4" fill="#30363d" stroke="#484f58" stroke-width="1"/>
+  <text x="390" y="252.5" text-anchor="end" class="mono" fill="#e6edf3" font-size="12">565.2 ms</text>
+
+  <text x="50" y="280" class="font" fill="#6e7681" font-size="11">零 LLVM 单遍前端：词法 + 语法 + 类型推导 + NLL 借用检查</text>
+
+  <!-- ==================== PANEL 2: Cold Edit-to-Run ==================== -->
+  <rect x="492" y="96" width="436" height="196" rx="10" fill="#161b22" stroke="#262c36" stroke-width="1"/>
+  <text x="510" y="124" class="font" fill="#f0f6fc" font-size="14.5" font-weight="600">冷启动编辑→运行闭环 (ms)</text>
+  <rect x="796" y="107" width="116" height="24" rx="12" fill="url(#badgeBg)" stroke="#f97316" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="854" y="123" text-anchor="middle" class="font" fill="#fdba74" font-size="11.5" font-weight="700">54.2× 快于 cargo</text>
+
+  <!-- Bar 2.1: Xiuyu run MIR (27.5 / 1489.8 * 248 = 4.6px -> min 8px) -->
+  <text x="510" y="164" class="font" fill="#e6edf3" font-size="12.5" font-weight="600">xiuyu 运行</text>
+  <rect x="610" y="149" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="610" y="149" width="9" height="22" rx="4" fill="url(#xyBar)"/>
+  <text x="627" y="164.5" class="mono" fill="#fb923c" font-size="12.5" font-weight="700">27.5 ms</text>
+  <text x="695" y="164.5" class="font" fill="#8b949e" font-size="11">(15.5× 快于 rustc)</text>
+
+  <!-- Bar 2.2: rustc + run (427.2 / 1489.8 * 248 = 71.1px) -->
+  <text x="510" y="208" class="mono" fill="#9ca3af" font-size="12">rustc + run</text>
+  <rect x="610" y="193" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="610" y="193" width="71" height="22" rx="4" fill="#4b5563"/>
+  <text x="689" y="208.5" class="mono" fill="#c9d1d9" font-size="12">427.2 ms</text>
+
+  <!-- Bar 2.3: cargo run (1489.8 = 248px) -->
+  <text x="510" y="252" class="mono" fill="#9ca3af" font-size="12">cargo run</text>
+  <rect x="610" y="237" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="610" y="237" width="248" height="22" rx="4" fill="#30363d" stroke="#484f58" stroke-width="1"/>
+  <text x="850" y="252.5" text-anchor="end" class="mono" fill="#e6edf3" font-size="12">1,489.8 ms</text>
+
+  <text x="510" y="280" class="font" fill="#6e7681" font-size="11">MIR 即时执行快路径：跳过链接开销，支持开发与测试毫秒级迭代</text>
+
+  <!-- ==================== PANEL 3: Standalone Native Binary Size ==================== -->
+  <rect x="32" y="310" width="436" height="196" rx="10" fill="#161b22" stroke="#262c36" stroke-width="1"/>
+  <text x="50" y="338" class="font" fill="#f0f6fc" font-size="14.5" font-weight="600">独立原生可执行文件体积 (KB)</text>
+  <rect x="344" y="321" width="108" height="24" rx="12" fill="url(#badgeBg)" stroke="#f97316" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="398" y="337" text-anchor="middle" class="font" fill="#fdba74" font-size="11.5" font-weight="700">体积缩减 47.7%</text>
+
+  <!-- Bar 3.1: Xiuyu C99 (67.5 / 129.0 * 248 = 129.8px) -->
+  <text x="50" y="378" class="font" fill="#e6edf3" font-size="12.5" font-weight="600">xiuyu (C99)</text>
+  <rect x="150" y="363" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="150" y="363" width="130" height="22" rx="4" fill="url(#xyBarBlue)"/>
+  <text x="288" y="378.5" class="mono" fill="#fb923c" font-size="12.5" font-weight="700">67.5 KB</text>
+
+  <!-- Bar 3.2: rustc -O (129.0 = 248px) -->
+  <text x="50" y="422" class="mono" fill="#9ca3af" font-size="12">rustc -O</text>
+  <rect x="150" y="407" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="150" y="407" width="248" height="22" rx="4" fill="#4b5563"/>
+  <text x="390" y="422.5" text-anchor="end" class="mono" fill="#e6edf3" font-size="12">129.0 KB</text>
+
+  <!-- Bar 3.3: cargo --release (129.0 = 248px) -->
+  <text x="50" y="466" class="mono" fill="#9ca3af" font-size="12">cargo --rel</text>
+  <rect x="150" y="451" width="248" height="22" rx="4" fill="#0d1117"/>
+  <rect x="150" y="451" width="248" height="22" rx="4" fill="#30363d" stroke="#484f58" stroke-width="1"/>
+  <text x="390" y="466.5" text-anchor="end" class="mono" fill="#e6edf3" font-size="12">129.0 KB</text>
+
+  <text x="50" y="494" class="font" fill="#6e7681" font-size="11">C99 后端默认启用段级死代码回收 (--gc-sections) 与符号裁剪 (-s)</text>
+
+  <!-- ==================== PANEL 4: Compiler Footprint ==================== -->
+  <rect x="492" y="310" width="436" height="196" rx="10" fill="#161b22" stroke="#262c36" stroke-width="1"/>
+  <text x="510" y="338" class="font" fill="#f0f6fc" font-size="14.5" font-weight="600">编译器本体分发体积 (MB)</text>
+  <rect x="802" y="321" width="110" height="24" rx="12" fill="url(#badgeBg)" stroke="#f97316" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="857" y="337" text-anchor="middle" class="font" fill="#fdba74" font-size="11.5" font-weight="700">82.3× 更轻量</text>
+
+  <!-- Bar 4.1: Xiuyu (2.9 / 238.7 * 248 = 3.0px -> min 8px) -->
+  <text x="510" y="384" class="font" fill="#e6edf3" font-size="12.5" font-weight="600">xiuyu 单文件</text>
+  <rect x="610" y="369" width="248" height="24" rx="4" fill="#0d1117"/>
+  <rect x="610" y="369" width="8" height="24" rx="4" fill="url(#xyBar)"/>
+  <text x="626" y="385.5" class="mono" fill="#fb923c" font-size="12.5" font-weight="700">2.9 MB</text>
+  <text x="684" y="385.5" class="font" fill="#8b949e" font-size="11">(0 外部依赖 · 完整编译链)</text>
+
+  <!-- Bar 4.2: rustc + LLVM (238.7 = 248px) -->
+  <text x="510" y="434" class="mono" fill="#9ca3af" font-size="12">rustc + LLVM</text>
+  <rect x="610" y="419" width="248" height="24" rx="4" fill="#0d1117"/>
+  <rect x="610" y="419" width="248" height="24" rx="4" fill="#4b5563"/>
+  <text x="850" y="435.5" text-anchor="end" class="mono" fill="#e6edf3" font-size="12">238.7 MB</text>
+
+  <text x="510" y="476" class="font" fill="#8b949e" font-size="11">原生算力对等 (fib(38))：xiuyu 92.0 ms vs rustc -O 101.4 ms</text>
+  <text x="510" y="494" class="font" fill="#6e7681" font-size="11">单二进制内置前端与 MIR，按需直通 C99 或 Rust/LLVM 原生优化</text>
+
+  <!-- Footer -->
+  <text x="32" y="536" class="font" fill="#6e7681" font-size="11.5">测试样例：examples/冒泡排序.xy 与等价转译 Rust 源码 · 完整复现脚本：python benches/bench.py</text>
+  <text x="928" y="536" text-anchor="end" class="mono" fill="#6e7681" font-size="11">github.com/shuiyue-cmyk/xiuyu</text>
+</svg>

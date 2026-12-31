@@ -31,6 +31,32 @@ Built as a **12-crate workspace with zero external crates.io dependencies (pure 
 
 ---
 
+## Benchmarks
+
+Beyond Simplified Chinese syntax and compile-time ownership checks, Xiuyu is architected for **low-latency developer feedback loops**, **compact native artifacts**, and **minimal toolchain footprint**:
+
+<p align="center">
+  <img src="docs/assets/benchmark-en.svg" alt="Xiuyu vs Rust Benchmark Comparison" width="900" />
+</p>
+
+| Metric | Xiuyu (`v0.1`) | `rustc 1.97.1` | `cargo 1.97.1` | Improvement |
+|---|---:|---:|---:|---|
+| Static type & borrow check (`冒泡排序.xy`) | **35.9 ms** | 171.2 ms | 565.2 ms | **4.8× vs `rustc` · 15.7× vs `cargo`** |
+| Cold edit-to-run feedback loop (MIR engine) | **27.5 ms** | 427.2 ms | 1,489.8 ms | **15.5× vs `rustc` · 54.2× vs `cargo`** |
+| Standalone native binary size (C99 `-O2 -s`) | **67.5 KB** | 129.0 KB | 129.0 KB | **47.7% smaller** |
+| Compiler distribution footprint (0-dep binary) | **2.9 MB** | 238.7 MB *(with LLVM)* | — | **82.3× smaller** |
+| Native compute parity (`fib(38)`, `--backend rust`) | **92.0 ms** | 101.4 ms | — | **Native parity with `rustc -O`** |
+
+**Architectural Drivers**:
+1. **Zero-LLVM Frontend & NLL Pre-Pass**: Static checking executes lexing, parsing, type inference, and non-lexical borrow checking without initializing heavyweight backend IR.
+2. **MIR Instant Execution Fast Path**: `xiuyu run` and `huocang test` bypass object emission and linking to deliver sub-30 ms iteration loops.
+3. **Section-Level Dead-Code Stripping**: The C99 backend compiles with `-ffunction-sections -fdata-sections -Wl,--gc-sections -s` by default to minimize standalone binary size.
+4. **Dual-Backend Flexibility**: Use MIR for instant iteration, C99/GCC for compact standalone binaries, or `--backend rust` for full LLVM `-O` native throughput.
+
+> Environment: Windows 11 (AMD64), `rustc 1.97.1`, `GCC 16.2.0`; median of 5–9 runs. Run `python benches/bench.py` to reproduce all measurements locally.
+
+---
+
 ## Key Features
 
 - **Static Type System**: Primitive integers (`整8`–`整64`/`整长`, `无8`–`无64`/`无长`), floats (`浮32`/`浮64`), `布尔`, `字符`, `字串`, `串片`, `向量<T>`, `箱<T>`, `选项<T>`, `结果<T, E>`, tuples, arrays, slices, references, function pointers, structs, enums, traits, `impl` blocks, generics, and `where` clauses.
